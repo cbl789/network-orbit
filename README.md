@@ -126,3 +126,7 @@ Not affiliated with Ubiquiti or the Blood project.
 ## License
 
 [MIT](LICENSE)
+
+**Use, build and run it at your own risk.** It comes with no warranty and no support promise, and
+the authors are not liable for any damage or loss. It handles a key to your network and has had no
+security audit, so read the code before you trust it.
