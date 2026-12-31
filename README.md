@@ -122,3 +122,7 @@ blood check && blood test
 ```
 
 Not affiliated with Ubiquiti or the Blood project.
+
+## License
+
+[MIT](LICENSE)

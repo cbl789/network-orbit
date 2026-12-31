@@ -10,3 +10,4 @@
 !docs/*.png
 shot.png
 !.gitattributes
+!LICENSE
