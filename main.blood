@@ -656,9 +656,10 @@ pub fn main() -> u8 {
                 ui.dispatch(mut scene, mut state, Msg.Frame)
                 sh.run_with(mut scene, mut state, 16, draw, { mut s, move msg, move cmds =>
                     if msg is .Tick && !s.demo {
-                        reap()
+                        let busy = reap()
                         s.ticks += 1
-                        if s.ticks % FETCH_EVERY == 0 && !s.setup.trusted.is_empty() { helper(s.me, "", "") }
+                        // Never two refreshes at once: each could raise its own Keychain prompt.
+                        if !busy && s.ticks % FETCH_EVERY == 0 && !s.setup.trusted.is_empty() { helper(s.me, "", "") }
                         if s.settings { s.setup = read_setup() }
                         reload(mut s, path)
                     }
