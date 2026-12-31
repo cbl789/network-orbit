@@ -5,7 +5,7 @@
 Your UniFi network as a living thing, in a native macOS window written entirely in
 [Blood](https://blood-lang.org).
 
-![Veins: the gateway is a beating heart, devices hang on veins](docs/veins.png)
+![Veins: the gateway is a beating heart, devices hang on veins](docs/veins.gif)
 
 *All screenshots show a made-up network.*
 
@@ -15,7 +15,7 @@ Your UniFi network as a living thing, in a native macOS window written entirely 
   are blood cells, cables are arteries, wireless uplinks are broken arteries, and devices are drops.
 - **Orbit:** the same network as planets and moons. Switch designs at the bottom left.
 
-![Orbit: access points and switches as planets, devices as moons](docs/orbit.png)
+![Orbit: access points and switches as planets, devices as moons](docs/orbit.gif)
 
 Click anything for its details. Filter by **all**, **Wi-Fi**, **cable** or **IoT**. On large
 networks, the number on a device pages through the clients that did not fit.
