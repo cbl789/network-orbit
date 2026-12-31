@@ -1,0 +1,705 @@
+namespace orbit
+
+@derive(std.Json) pub struct Hub {
+    pub id: str
+    pub name: str
+    pub role: str
+    pub ip: str
+    pub link: str
+    pub up: str
+    pub parent: u64
+    pub wireless: bool
+}
+@derive(std.Json) pub struct Client {
+    pub id: str
+    pub name: str
+    pub hub: u64
+    pub ip: str
+    pub net: str
+    pub signal: i64
+    /// Bytes per second, both directions, when last fetched.
+    pub rate: i64
+    pub iot: bool
+}
+@derive(std.Json) pub struct Net {
+    pub taken: str
+    pub hubs: Vec<Hub>
+    pub clients: Vec<Client>
+}
+
+@derive(Copy, Eq) pub enum Pick { Nothing, Hub(u64), Client(u64) }
+@derive(Copy, Eq) pub enum Filter { All, Wifi, Cable, Iot }
+@derive(Copy, Eq) pub enum Hit { Map(Pick), Tab(Filter), Motion, Design, Settings, More, Do(Action), Idle }
+pub enum Msg { Press(Hit), Frame, Tick, HostEdit(ui.FieldChange), IotEdit(ui.FieldChange) }
+pub struct State { net: Net, pick: Pick, status: str, ticks: u64, frame: u64, moving: bool, filter: Filter, veins: bool, plan: Plan, page: u64, setup: Setup, settings: bool, host_field: ui.TextField, iot_field: ui.TextField,
+    /// This program, where its data goes, a made-up network instead of a real one, and whether
+    /// only the icon is drawn.
+    me: str, home: str, demo: bool, icon: bool }
+
+const WIN_W: f32 = 1200.0
+const WIN_H: f32 = 720.0
+const SQUASH: f32 = 0.78
+const TAU: f32 = 6.2831855
+const FRAME_MS: i64 = 33
+
+fn red(a: f32) -> ui.Color { ui.Color.from_rgb(14426938u32, a) }
+fn hot(a: f32) -> ui.Color { ui.Color.from_rgb(16728664u32, a) }
+fn paper(a: f32) -> ui.Color { ui.Color.from_rgb(15658734u32, a) }
+fn ground() -> ui.Color { ui.Color.from_rgb(657930u32, 1.0) }
+
+/// A repeatable pseudo-random number in 0..1.
+fn noise(t: f32) -> f32 { std.f32.abs(std.f32.sin(t * 12.9898)) * 437.585 % 1.0 }
+
+fn planet_size(p: Plan, net: Net, i: u64) -> f32 {
+    p.scale[i] * (if net.hubs[i].role == "switch" { 25.0 } else if i == 0 { 52.0 } else { 44.0 })
+}
+fn orbit_size(p: Plan, net: Net, i: u64) -> f32 {
+    p.scale[i] * (if net.hubs[i].role == "switch" { 90.0 } else if i == 0 { 128.0 } else { 134.0 })
+}
+
+/// Where client `i` sits at `t` seconds: spread round its hub on two rings, all turning slowly.
+/// Only meaningful when the plan gave it a place.
+fn place(p: Plan, net: Net, i: u64, t: f32) -> (f32, f32) {
+    let h = net.clients[i].hub
+    let n = std.num.max<u64>(1, p.count[h])
+    let k = std.num.max<i64>(0, p.slot[i]).to_u64()
+    let turn = t * (if h % 2 == 0 { 0.045 } else { -0.038 })
+    let a = k.to_f32() / n.to_f32() * TAU - 1.25 + turn
+    let r = orbit_size(p, net, h) + (if k % 2 == 0 { 0.0 } else { 28.0 * p.scale[h] })
+    (p.x[h] + std.f32.cos(a) * r, p.y[h] + std.f32.sin(a) * r * SQUASH)
+}
+
+fn dot(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, ink: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x - r, y - r, r * 2.0, r * 2.0), fill: ink, radius: r })
+}
+fn block(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let _ = v.paint_rect(ui.PaintRect { at: ui.Rect.new(x, y, w, h), fill: ink })
+}
+
+/// Advance of one character of the system monospace face.
+fn advance(size: f32) -> f32 { size * 0.61 }
+fn width(text: str, size: f32) -> f32 { text.len().to_f32() * advance(size) }
+
+fn write(mut v: ui.View<Msg>, x: f32, y: f32, text: str, size: f32, ink: ui.Color) {
+    let _ = v.paint_text(text, ui.PaintText {
+        at: ui.Rect.new(x, y, width(text, size) + 24.0, size + 6.0), color: ink, font: ui.Font.sized(size, ui.FACE_MONO),
+    })
+}
+
+/// A red highlight with torn edges, like a rubber stamp.
+fn stamp(mut v: ui.View<Msg>, x: f32, y: f32, w: f32, h: f32, seed: f32) {
+    block(mut v, x, y, w, h, red(1.0))
+    let px = x
+    let k: f32 = 0.0
+    while px < x + w - 3.0 {
+        block(mut v, px, y - noise(seed + k) * 2.2, 3.0, 2.5, red(1.0))
+        block(mut v, px, y + h - 1.0, 3.0, noise(seed + k + 40.0) * 2.8, red(1.0))
+        px += 3.0
+        k += 1.0
+    }
+    for i in 0..5 {
+        let f = i.to_f32()
+        block(mut v, x - noise(seed + f * 7.0) * 3.0, y + f * h / 5.0, 3.5, h / 5.0, red(1.0))
+        block(mut v, x + w - 0.5, y + f * h / 5.0, noise(seed + f * 11.0) * 3.5, h / 5.0, red(1.0))
+    }
+}
+/// `text` on a stamp; returns where the next word starts.
+fn stamped(mut v: ui.View<Msg>, x: f32, y: f32, text: str, size: f32, seed: f32) -> f32 {
+    let w = width(text, size) + 10.0
+    stamp(mut v, x, y - 1.0, w, size + 6.0, seed)
+    write(mut v, x + 5.0, y, text, size, ground())
+    x + w
+}
+
+/// A hand-drawn underline.
+fn scrawl(mut v: ui.View<Msg>, x: f32, y: f32, w: f32) {
+    let px: f32 = 0.0
+    while px < w {
+        let lift = noise(px) * 1.2 + std.f32.sin(px / w * 3.1) * 1.3
+        block(mut v, x + px, y - lift, 3.0, 2.6, red(1.0))
+        px += 2.4
+    }
+}
+
+fn line_dots(mut v: ui.View<Msg>, ax: f32, ay: f32, bx: f32, by: f32, n: u64, r: f32, ink: ui.Color) {
+    for k in 0..n {
+        let t = k.to_f32() / n.to_f32()
+        dot(mut v, ax + (bx - ax) * t, ay + (by - ay) * t, r, ink)
+    }
+}
+
+fn stars(mut v: ui.View<Msg>, t: f32) {
+    for i in 0..170 {
+        let f = i.to_f32()
+        let x = 345.0 + noise(f + 0.3) * 845.0
+        let y = 8.0 + noise(f + 91.7) * 700.0
+        let glint = 0.12 + 0.3 * std.f32.abs(std.f32.sin(t * (0.3 + noise(f + 5.0)) + f))
+        dot(mut v, x, y, if i % 23 == 0 { 1.3 } else { 0.7 }, paper(glint))
+    }
+}
+
+/// A spinning cratered sphere in halftone.
+fn planet(mut v: ui.View<Msg>, cx: f32, cy: f32, radius: f32, spin: f32, picked: bool) {
+    for g in 0..9 {
+        let f = g.to_f32()
+        dot(mut v, cx, cy, radius + 18.0 - f * 2.0, if picked { red(0.018) } else { paper(0.0016) })
+    }
+    dot(mut v, cx, cy, radius + 1.5, ground())
+    // Craters as (x, y, z, size) on the unit sphere, turned about the vertical axis.
+    let craters: [(f32, f32, f32, f32); 6] = [
+        (0.0, -0.35, 0.94, 0.30), (0.78, 0.2, 0.59, 0.22), (-0.6, 0.5, 0.62, 0.26),
+        (-0.82, -0.3, -0.49, 0.34), (0.3, 0.7, -0.65, 0.24), (0.55, -0.6, -0.58, 0.19),
+    ]
+    let c = std.f32.cos(spin)
+    let sn = std.f32.sin(spin)
+    let turned: [(f32, f32, f32, f32); 6] = [(0.0, 0.0, 0.0, 0.0); 6]
+    for i in 0..6 {
+        let (qx, qy, qz, qr) = craters[i]
+        turned[i] = (qx * c + qz * sn, qy, qz * c - qx * sn, qr)
+    }
+    let step: f32 = if radius < 30.0 { 3.4 } else { 3.9 }
+    let y = -radius
+    let row: u64 = 0
+    while y <= radius {
+        let x = -radius + (if row % 2 == 0 { 0.0 } else { step / 2.0 })
+        while x <= radius {
+            let nx = x / radius
+            let ny = y / radius
+            let d = nx * nx + ny * ny
+            if d <= 1.0 {
+                let z = std.f32.sqrt(1.0 - d)
+                let lit = z * 0.66 - nx * 0.48 - ny * 0.52
+                for i in 0..6 {
+                    let (qx, qy, qz, qr) = turned[i]
+                    let dx = nx - qx
+                    let dy = ny - qy
+                    let dz = z - qz
+                    let far = dx * dx + dy * dy + dz * dz
+                    if far < qr * qr { lit = lit * 0.22 + (dx + dy) * 0.8 } else if far < qr * qr * 1.7 { lit += 0.3 }
+                }
+                let tone = std.num.max<f32>(0.0, std.num.min<f32>(lit, 1.0))
+                let grain = noise(x * 3.1 + y * 7.7) * 0.22
+                let size = 0.35 + tone * step * 0.36
+                let alpha = std.num.min<f32>(1.0, 0.16 + tone * 0.72 + grain)
+                dot(mut v, cx + x, cy + y, size, if picked { hot(alpha) } else { paper(alpha) })
+            }
+            x += step
+        }
+        y += step * 0.87
+        row += 1
+    }
+}
+
+fn orbit_line(mut v: ui.View<Msg>, cx: f32, cy: f32, r: f32, turn: f32) {
+    let steps = r * 0.6
+    let i: f32 = 0.0
+    while i < steps {
+        let a = i / steps * TAU + turn
+        dot(mut v, cx + std.f32.cos(a) * r, cy + std.f32.sin(a) * r * SQUASH, 0.8, paper(0.17))
+        i += 1.0
+    }
+}
+
+fn shown(c: Client, filter: Filter) -> bool {
+    match filter {
+        .All => true
+        .Wifi => c.signal != 0
+        .Cable => c.signal == 0
+        .Iot => c.iot
+    }
+}
+
+fn links(s: State, mut v: ui.View<Msg>, t: f32) {
+    for i in 1..s.net.hubs.len() {
+        let up = s.net.hubs[i].parent
+        let (ax, ay) = (s.plan.x[up], s.plan.y[up])
+        let (bx, by) = (s.plan.x[i], s.plan.y[i])
+        if s.net.hubs[i].wireless {
+            // Dashes march from the access point back towards its parent.
+            for k in 0..30 {
+                let p = (k.to_f32() / 30.0 - t * 0.04 % 1.0 + 1.0) % 1.0
+                dot(mut v, ax + (bx - ax) * p, ay + (by - ay) * p, 1.6, red(0.85))
+            }
+        } else {
+            line_dots(mut v, ax, ay, bx, by, 130, 1.1, red(0.6))
+            for k in 0..3 {
+                let p = (t * 0.22 + k.to_f32() / 3.0) % 1.0
+                dot(mut v, ax + (bx - ax) * p, ay + (by - ay) * p, 6.0, hot(0.18))
+                dot(mut v, ax + (bx - ax) * p, ay + (by - ay) * p, 2.6, hot(1.0))
+            }
+        }
+    }
+}
+
+/// Dots running from a busy device to its hub: more of them the more it is transferring.
+fn traffic(mut v: ui.View<Msg>, x: f32, y: f32, hx: f32, hy: f32, rate: i64, phase: f32, t: f32) {
+    let n: u64 = if rate > 1000000 { 6 } else if rate > 100000 { 4 } else if rate > 10000 { 2 } else if rate > 1500 { 1 } else { 0 }
+    for k in 0..n {
+        let p = (t * 0.35 + phase + k.to_f32() / n.to_f32()) % 1.0
+        dot(mut v, x + (hx - x) * p, y + (hy - y) * p, 1.7, hot(0.9 * (1.0 - p)))
+    }
+}
+
+fn reticle(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, t: f32) {
+    for k in 0..36 {
+        let a = k.to_f32() / 36.0 * TAU
+        dot(mut v, x + std.f32.cos(a) * r, y + std.f32.sin(a) * r, 1.2, hot(1.0))
+    }
+    for k in 0..4 {
+        let a = k.to_f32() / 4.0 * TAU + t * 0.8
+        for j in 0..4 {
+            let out = r - 3.0 + j.to_f32() * 3.0
+            dot(mut v, x + std.f32.cos(a) * out, y + std.f32.sin(a) * out, 1.3, hot(1.0))
+        }
+    }
+}
+
+fn scene(s: State, mut v: ui.View<Msg>, t: f32) {
+    stars(mut v, t)
+    links(s, mut v, t)
+    for i in 0..s.net.clients.len() {
+        if s.plan.slot[i] < 0 { continue }
+        let (x, y) = place(s.plan, s.net, i, t)
+        let h = s.net.clients[i].hub
+        let (hx, hy) = (s.plan.x[h], s.plan.y[h])
+        if shown(s.net.clients[i], s.filter) { traffic(mut v, x, y, hx, hy, s.net.clients[i].rate, noise(i.to_f32()), t) }
+        if s.pick == .Client(i) { line_dots(mut v, x, y, hx, hy, 30, 0.9, hot(0.7)) }
+    }
+    for i in 0..s.net.hubs.len() {
+        let (x, y) = (s.plan.x[i], s.plan.y[i])
+        let r = planet_size(s.plan, s.net, i)
+        orbit_line(mut v, x, y, orbit_size(s.plan, s.net, i), t * 0.02)
+        planet(mut v, x, y, r, t * 0.16 + i.to_f32() * 2.1, s.pick == .Hub(i))
+        if s.pick == .Hub(i) { reticle(mut v, x, y, r + 9.0, t) }
+        let name = s.net.hubs[i].name
+        let ny = if r < 30.0 { y - r - 24.0 } else { y + r + 10.0 }
+        block(mut v, x - width(name, 12.0) / 2.0 - 3.0, ny, width(name, 12.0) + 6.0, 16.0, ground())
+        write(mut v, x - width(name, 12.0) / 2.0, ny, name, 12.0, paper(1.0))
+    }
+    overflow(s, mut v)
+    for i in 0..s.net.clients.len() {
+        if s.plan.slot[i] < 0 { continue }
+        let (x, y) = place(s.plan, s.net, i, t)
+        let h = s.net.clients[i].hub
+        let hx = s.plan.x[h]
+        let picked = s.pick == .Client(i)
+        let lit: f32 = if shown(s.net.clients[i], s.filter) { 1.0 } else { 0.13 }
+        let iot = s.net.clients[i].iot
+        dot(mut v, x, y, 8.0, if iot { red(0.14 * lit) } else { paper(0.025 * lit) })
+        dot(mut v, x, y, 4.6, if iot || picked { red(lit) } else { paper(0.96 * lit) })
+        dot(mut v, x - 1.2, y - 1.2, 1.4, if iot || picked { hot(lit) } else { paper(lit) })
+        if picked { reticle(mut v, x, y, 12.0, t) }
+        // Crowded layouts name only the picked device.
+        if !picked && s.plan.scale[h] < 0.75 { continue }
+        let name = s.net.clients[i].name
+        let w = width(name, 10.5)
+        let lx = if x < hx - 40.0 { x - 14.0 - w } else { x + 14.0 }
+        block(mut v, lx - 2.0, y - 7.0, w + 4.0, 14.0, ui.Color.from_rgb(657930u32, 0.82))
+        if picked {
+            let _ = stamped(mut v, lx - 4.0, y - 7.0, name, 10.5, i.to_f32())
+        } else {
+            write(mut v, lx, y - 7.0, name, 10.5, paper(0.66 * lit))
+        }
+    }
+}
+
+/// What did not fit round each hub.
+fn overflow(s: State, mut v: ui.View<Msg>) {
+    for h in 0..s.net.hubs.len() {
+        let text = more_label(s.plan, h)
+        if text.is_empty() { continue }
+        let (x, y) = more_spot(s.plan, h)
+        let w = width(text, 10.5)
+        block(mut v, x - w / 2.0 - 4.0, y - 2.0, w + 8.0, 16.0, ground())
+        write(mut v, x - w / 2.0, y, text, 10.5, hot(1.0))
+    }
+}
+
+/// One `"key": value,` line of the selected thing.
+fn field(mut v: ui.View<Msg>, y: f32, key: str, value: str, quoted: bool, strong: bool) {
+    let k = "\"$key\":"
+    write(mut v, 50.0, y, k, 11.5, if strong { hot(1.0) } else { paper(0.55) })
+    let text = if quoted { "\"$value\"," } else { "$value," }
+    write(mut v, 50.0 + width(k, 11.5) + 7.0, y, text, 11.5, if strong { hot(1.0) } else { paper(0.95) })
+}
+
+fn details(s: State, mut v: ui.View<Msg>) {
+    match s.pick {
+        .Client(i) => {
+            write(mut v, 36.0, 484.0, "{", 11.5, paper(0.55))
+            field(mut v, 504.0, "name", s.net.clients[i].name, true, true)
+            field(mut v, 524.0, "ip", s.net.clients[i].ip, true, false)
+            field(mut v, 544.0, "via", s.net.hubs[s.net.clients[i].hub].name, true, false)
+            field(mut v, 564.0, "link", s.net.clients[i].net, true, false)
+            let signal = s.net.clients[i].signal
+            let quality = if signal == 0 { "wired" } else if signal >= -60 { "good" } else if signal >= -70 { "fair" } else { "weak" }
+            field(mut v, 584.0, "signal", if signal == 0 { quality.clone() } else { "$signal dBm, $quality" }, true, false)
+            let kb = s.net.clients[i].rate / 1000
+            field(mut v, 604.0, "kB_per_s", "$kb", false, false)
+            write(mut v, 36.0, 624.0, "}", 11.5, paper(0.55))
+        }
+        .Hub(i) => {
+            write(mut v, 36.0, 484.0, "{", 11.5, paper(0.55))
+            field(mut v, 504.0, "name", s.net.hubs[i].name, true, true)
+            field(mut v, 524.0, "ip", s.net.hubs[i].ip, true, false)
+            field(mut v, 544.0, "role", s.net.hubs[i].role, true, false)
+            write(mut v, 50.0, 564.0, "\"link\":", 11.5, paper(0.55))
+            write(mut v, 64.0, 582.0, s.net.hubs[i].link, 11.0, paper(0.95))
+            field(mut v, 604.0, "up", s.net.hubs[i].up, true, false)
+            write(mut v, 36.0, 624.0, "}", 11.5, paper(0.55))
+        }
+        .Nothing => {
+            write(mut v, 36.0, 484.0, "nothing selected.", 11.5, paper(0.4))
+        }
+    }
+}
+
+const TAB_Y: f32 = 396.0
+fn tab_x(i: u64) -> f32 { match i { 0 => 36.0, 1 => 88.0, 2 => 152.0, _ => 224.0 } }
+
+fn column(s: State, mut v: ui.View<Msg>) {
+    let big = ui.Font.sized(38.0, ui.FACE_BOLD)
+    let second = if s.veins { "VEINS" } else { "ORBIT" }
+    if s.veins {
+        drop(mut v, 52.0, 74.0, 17.0, red(1.0))
+        dot(mut v, 46.0, 70.0, 3.5, paper(0.85))
+    } else {
+        for k in 0..26 {
+            let a = k.to_f32() / 26.0 * TAU
+            dot(mut v, 52.0 + std.f32.cos(a) * 19.0, 62.0 + std.f32.sin(a) * 7.0 - std.f32.cos(a) * 6.0, 1.3, paper(0.8))
+        }
+        dot(mut v, 52.0, 62.0, 11.0, red(1.0))
+    }
+    let _ = v.paint_text("NETWORK", ui.PaintText { at: ui.Rect.new(82.0, 30.0, 220.0, 44.0), color: red(1.0), font: big })
+    let _ = v.paint_text(second, ui.PaintText { at: ui.Rect.new(82.0, 68.0, 220.0, 44.0), color: red(1.0), font: big })
+    write(mut v, 36.0, 142.0, if s.veins { "your network has a" } else { "your home network, in" }, 13.0, paper(0.92))
+    let x = stamped(mut v, 36.0, 166.0, if s.veins { "LIVE PULSE" } else { "LIVE ORBIT" }, 13.0, 3.0)
+    write(mut v, x + 6.0, 166.0, "right now.", 13.0, paper(0.92))
+    let moons = s.net.clients.len()
+    let planets = s.net.hubs.len()
+    let x2 = stamped(mut v, 36.0, 190.0, if s.veins { "$moons DROPS" } else { "$moons MOONS" }, 13.0, 8.0)
+    write(mut v, x2 + 6.0, 190.0, "on", 13.0, paper(0.92))
+    let _ = stamped(mut v, x2 + 32.0, 190.0, if s.veins { "$planets ORGANS" } else { "$planets PLANETS" }, 13.0, 13.0)
+
+    let live = s.status == "live"
+    write(mut v, 36.0, 232.0, if live { "live." } else { "not live." }, 12.0, hot(1.0))
+    write(mut v, 36.0, 252.0, if live { s.net.taken.clone() } else { s.status.clone() }, 11.0, paper(0.45))
+
+    write(mut v, 36.0, 300.0, if s.veins { "drops are devices. the heart is" } else { "moons are devices. planets are" }, 11.5, paper(0.55))
+    write(mut v, 36.0, 318.0, if s.veins { "your gateway. dark drops are on" } else { "your UniFi boxes. red moons live" }, 11.5, paper(0.55))
+    write(mut v, 36.0, 336.0, if s.veins { "the IoT network. the heart beats" } else { "on the IoT network. sparks show" }, 11.5, paper(0.55))
+    write(mut v, 36.0, 354.0, if s.veins { "faster when traffic rises." } else { "who is talking." }, 11.5, paper(0.55))
+
+    let tabs: [(str, Filter); 4] = [("ALL", .All), ("WIFI", .Wifi), ("CABLE", .Cable), ("IOT", .Iot)]
+    for i in 0..4 {
+        let (name, f) = tabs[i]
+        let on_now = s.filter == f
+        write(mut v, tab_x(i), TAB_Y, name, 13.0, if on_now { paper(1.0) } else { paper(0.45) })
+        if on_now { scrawl(mut v, tab_x(i), TAB_Y + 25.0, width(name, 13.0)) } else {
+            block(mut v, tab_x(i), TAB_Y + 25.0, width(name, 13.0), 1.0, paper(0.18))
+        }
+    }
+
+    write(mut v, 36.0, 448.0, "▸", 12.0, hot(1.0))
+    write(mut v, 52.0, 448.0, if s.veins { "click a drop or an organ." } else { "click a planet or a moon." }, 12.0, paper(0.92))
+    details(s, mut v)
+    write(mut v, 36.0, 678.0, if s.moving { "pause" } else { "play" }, 12.0, hot(1.0))
+    write(mut v, 100.0, 678.0, if s.veins { "design: veins ⇄" } else { "design: orbit ⇄" }, 12.0, paper(0.6))
+    write(mut v, 244.0, 678.0, "settings", 12.0, if s.settings { hot(1.0) } else { paper(0.6) })
+}
+
+fn hit(s: State, x: f32, y: f32) -> Hit {
+    if x < 340.0 {
+        if y >= TAB_Y - 6.0 && y <= TAB_Y + 32.0 {
+            if x >= tab_x(3) - 8.0 { return .Tab(.Iot) }
+            if x >= tab_x(2) - 8.0 { return .Tab(.Cable) }
+            if x >= tab_x(1) - 8.0 { return .Tab(.Wifi) }
+            return .Tab(.All)
+        }
+        if y >= 668.0 && x <= 100.0 { return .Motion }
+        if y >= 668.0 && x >= 236.0 { return .Settings }
+        if y >= 668.0 { return .Design }
+        return .Idle
+    }
+    if s.settings { return settings_hit(x, y) }
+    let t = seconds(s)
+    for h in 0..s.net.hubs.len() {
+        if s.plan.more[h] == 0 || s.plan.count[h] == 0 { continue }
+        let (mx, my) = more_spot(s.plan, h)
+        if std.f32.abs(x - mx) <= 22.0 && y >= my - 4.0 && y <= my + 18.0 { return .More }
+    }
+    for i in 0..s.net.clients.len() {
+        if s.plan.slot[i] < 0 { continue }
+        let (cx, cy) = if s.veins { vein_end(s.plan, s.net, i, t) } else { place(s.plan, s.net, i, t) }
+        if (x - cx) * (x - cx) + (y - cy) * (y - cy) <= 225.0 { return .Map(.Client(i)) }
+    }
+    for i in 0..s.net.hubs.len() {
+        let dx = x - s.plan.x[i]
+        let dy = y - s.plan.y[i]
+        let r = planet_size(s.plan, s.net, i)
+        if dx * dx + dy * dy <= r * r { return .Map(.Hub(i)) }
+    }
+    .Map(.Nothing)
+}
+
+fn seconds(s: State) -> f32 { s.frame.to_f32() * (FRAME_MS.to_f32() / 1000.0) }
+
+fn draw(s: State, mut v: ui.View<Msg>) {
+    if s.icon {
+        icon_art(s, mut v)
+        return
+    }
+    let back = v.style(ui.Style { bg: .Some(ground()) })
+    v.col("sky", ui.Box { style: back, w: ui.Sizing.fixed(WIN_W), h: ui.Sizing.fixed(WIN_H) }) { mut v =>
+        v.on_drag { e =>
+            if e.kind is .Start { .Some(Msg.Press(hit(s, e.x - e.rect.x, e.y - e.rect.y))) } else { .None }
+        }
+        if s.settings {
+            settings_labels(s, mut v)
+        } else if s.veins {
+            anatomy(s, mut v, seconds(s))
+        } else {
+            scene(s, mut v, seconds(s))
+        }
+        column(s, mut v)
+        if s.settings { settings_fields(s, mut v) }
+    }
+}
+
+const TICK_MS: i64 = 2000
+/// Fetch from the gateway every this many ticks.
+const FETCH_EVERY: u64 = 8
+
+/// The identity behind a selection, so it survives a refresh that reorders the lists.
+fn picked_id(s: State) -> str {
+    match s.pick {
+        .Client(i) => s.net.clients[i].id.clone()
+        .Hub(i) => s.net.hubs[i].id.clone()
+        .Nothing => ""
+    }
+}
+fn find(net: Net, pick: Pick, id: str) -> Pick {
+    match pick {
+        .Client(_) => {
+            for i in 0..net.clients.len() { if net.clients[i].id == id { return .Client(i) } }
+        }
+        .Hub(_) => {
+            for i in 0..net.hubs.len() { if net.hubs[i].id == id { return .Hub(i) } }
+        }
+        .Nothing => {}
+    }
+    .Nothing
+}
+
+fn read_or(path: str, fallback: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => fallback.clone(),
+        std.Malformed { .. } => fallback.clone(),
+    }
+}
+
+/// Takes over whatever the last fetch wrote. A missing or broken file keeps the old picture.
+fn reload(mut s: State, path: str) needs { std.sys.Fs } {
+    s.status = read_or("${s.home}/data/status.txt", "snapshot")
+    let text = read_or(path, "")
+    let id = picked_id(s)
+    // Nothing saved, for example right after trusting another gateway: show an empty sky.
+    if text.is_empty() {
+        s.net = Net { taken: "never", hubs: [], clients: [] }
+        s.pick = .Nothing
+        s.plan = no_plan()
+        return
+    }
+    try {
+        let net = std.json.decode<Net>(text)?
+        s.pick = find(net, s.pick, id)
+        s.net = move net
+        s.plan = arrange(s.net, s.filter, s.page)
+    } catch {
+        std.json.Bad { .. } => {
+            s.status = "cannot read the snapshot"
+        }
+    }
+}
+
+fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        Msg.Press(h) => match h {
+            .Map(p) => s.pick = p
+            .Tab(f) => {
+                s.filter = f
+                s.page = 0
+                s.plan = arrange(s.net, s.filter, s.page)
+            }
+            .Motion => s.moving = !s.moving
+            .Design => s.veins = !s.veins
+            .More => {
+                s.page += 1
+                s.plan = arrange(s.net, s.filter, s.page)
+            }
+            .Settings => {
+                s.settings = !s.settings
+                if s.settings {
+                    s.host_field.set(s.setup.host)
+                    s.iot_field.set(s.setup.iot)
+                }
+            }
+            // Run by `main`'s closure, which is allowed to start programs.
+            .Do(_) => {}
+            .Idle => {}
+        }
+        Msg.HostEdit(c) => { let _ = s.host_field.apply_change(c) }
+        Msg.IotEdit(c) => { let _ = s.iot_field.apply_change(c) }
+        Msg.Frame => {
+            if s.moving { s.frame += 1 }
+            cmds.after(std.time.millis(FRAME_MS), Msg.Frame)
+        }
+        // The effects run in `main`'s closure; this only books the next tick.
+        Msg.Tick => cmds.after(std.time.millis(TICK_MS), Msg.Tick)
+    }
+}
+
+impl ui.App<Msg> for State {
+    fn draw(s: State, mut v: ui.View<Msg>) { draw(s, mut v) }
+    fn on(mut s: State, msg: Msg, mut cmds: ui.Cmds<Msg>) { on(mut s, msg.clone(), mut cmds) }
+}
+
+/// Renders a few frames offscreen and writes a PNG, so the layout can be checked without a window.
+fn shot(mut state: State, path: str, pick: Pick, frame: u64) -> u8 needs { ui.WindowHost } {
+    state.pick = pick
+    state.frame = frame
+    let sh = ui.Window.open(WIN_W, WIN_H, "Network Orbit", .Dark, .Headless)
+    if !sh.is_open() { return 2 }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(WIN_W, WIN_H)
+    for _ in 0..3 {
+        let kind = scene.step_host(state, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+    }
+    if sh.screenshot(path) { 0 } else { 1 }
+}
+
+fn blank(move net: Net) -> State {
+    let plan = arrange(net, .All, 0)
+    State {
+        net: move net, pick: .Nothing, status: "starting", ticks: 0, frame: 0, moving: true, filter: .All, veins: false,
+        plan: move plan, page: 0, setup: no_setup(), settings: false, host_field: ui.TextField {}, iot_field: ui.TextField {},
+        me: "", home: ".", demo: false, icon: false,
+    }
+}
+
+fn argument(args: Vec<str>, i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+
+/// `orbit [snapshot.json] [--veins] [--settings] [--demo [STEP]] [--shot out.png [selected]]`,
+/// `orbit --pack [DIR]`, and `orbit --helper VERB VALUE` (what the app runs to do its work).
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        provide { std.Unsafe, Mac } {
+            let args = std.os.args()
+            if argument(args, 0) == "--helper" {
+                run_helper(argument(args, 1), argument(args, 2))
+                return 0
+            }
+            let me = match std.os.argv0_bytes() {
+                .Some(b) => try { std.text.from_utf8_slice(b.view_of())? } catch { std.Malformed { .. } => "" }
+                .None => ""
+            }
+            let empty: Net = Net { taken: "never", hubs: [], clients: [] }
+            let state = blank(move empty)
+            state.veins = me.contains(".app/Contents/MacOS/")
+            state.me = move me
+            state.home = home_dir()
+            let path = if args.len() > 0 && !args[0].starts_with("--") { args[0].clone() } else { "${state.home}/data/network.json" }
+            let demo_step: u64 = 3
+            for i in 0..args.len() {
+                if args[i] == "--veins" { state.veins = true }
+                if args[i] == "--settings" { state.settings = true }
+                if args[i] == "--demo" {
+                    state.demo = true
+                    demo_step = try { std.num.parse_u64(argument(args, i + 1))? } catch {
+                        std.Malformed { .. } => 3,
+                        std.Overflow { .. } => 3,
+                    }
+                }
+            }
+            // The demo touches no preferences, Keychain, files or network.
+            if state.demo {
+                state.net = demo_net()
+                state.plan = arrange(state.net, state.filter, 0)
+                state.status = "live"
+                state.setup = demo_setup(demo_step)
+            } else {
+                reload(mut state, path)
+                state.setup = read_setup()
+                // First start: nothing to show yet, so open the settings.
+                if state.setup.trusted.is_empty() || !state.setup.has_key { state.settings = true }
+            }
+            if state.settings {
+                state.host_field.set(state.setup.host)
+                state.iot_field.set(state.setup.iot)
+            }
+            provide { ui.WindowHost } {
+                if argument(args, 0) == "--pack" { return pack(mut state, if args.len() > 1 { args[1].clone() } else { "dist" }) }
+                for i in 0..args.len() {
+                    if args[i] == "--shot" && i + 1 < args.len() {
+                        let picked = argument(args, i + 2) == "selected"
+                        let pick: Pick = if picked && state.net.clients.len() > 0 { .Client(0) } else { .Nothing }
+                        return shot(mut state, args[i + 1], pick, 90)
+                    }
+                }
+                if !state.demo { helper(state.me, "", "") }
+                let sh = ui.Window.open(WIN_W, WIN_H, "Network Orbit", .Dark, .Standard {})
+                if !sh.is_open() { return 2 }
+                defer sh.close()
+                let scene = ui.Scene.new<Msg>(WIN_W, WIN_H)
+                ui.dispatch(mut scene, mut state, Msg.Tick)
+                ui.dispatch(mut scene, mut state, Msg.Frame)
+                sh.run_with(mut scene, mut state, 16, draw, { mut s, move msg, move cmds =>
+                    if msg is .Tick && !s.demo {
+                        reap()
+                        s.ticks += 1
+                        if s.ticks % FETCH_EVERY == 0 && !s.setup.trusted.is_empty() { helper(s.me, "", "") }
+                        if s.settings { s.setup = read_setup() }
+                        reload(mut s, path)
+                    }
+                    if msg is .Press(h) && !s.demo {
+                        if h is .Do(action) {
+                            match action {
+                                .Probe => helper(s.me, "probe", s.host_field.value)
+                                .Trust => helper(s.me, "trust", "")
+                                .SaveKey => helper(s.me, "savekey", "")
+                                .NextSite => helper(s.me, "site", "")
+                                .SaveIot => helper(s.me, "iot", s.iot_field.value)
+                            }
+                        }
+                        if h is .Settings { s.setup = read_setup() }
+                    }
+                    on(mut s, move msg, mut cmds)
+                    cmds
+                })
+                0
+            }
+        }
+    }
+}
+
+test "a click on a moving moon picks it" {
+    let net = Net {
+        taken: "now",
+        hubs: [Hub { id: "h", name: "h", role: "r", ip: "1", link: "l", up: "u", parent: 0, wireless: false }],
+        clients: [Client { id: "c", name: "c", hub: 0, ip: "2", net: "n", signal: -50, rate: 0, iot: false }],
+    }
+    assert find(net, .Client(9), "c") == .Client(0)
+    assert find(net, .Client(0), "gone") == .Nothing
+    let s = blank(move net)
+    s.frame = 300
+    let (x, y) = place(s.plan, s.net, 0, seconds(s))
+    assert hit(s, x, y) == .Map(.Client(0))
+    assert hit(s, 578.0, 262.0) == .Map(.Hub(0))
+    assert hit(s, 1150.0, 690.0) == .Map(.Nothing)
+    assert hit(s, tab_x(3), TAB_Y) == .Tab(.Iot)
+    assert hit(s, 150.0, 680.0) == .Design
+    assert hit(s, 260.0, 680.0) == .Settings
+    s.settings = true
+    assert hit(s, LEFT + 10.0, KEY_Y + 10.0) == .Do(.SaveKey)
+}

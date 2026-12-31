@@ -1,0 +1,207 @@
+namespace orbit
+
+// Everything that talks to the gateway. The app starts a copy of itself (`orbit --helper ...`)
+// for each job, so the window never waits.
+
+fn good_host(host: str) -> bool {
+    if host.is_empty() || host.len() > 253 || host.byte(0) == '-' || host.byte(0) == '.' { return false }
+    for i in 0..host.len() {
+        let c = host.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':'
+        if !fine { return false }
+    }
+    true
+}
+
+/// Only these characters may appear in a key or a site name: nothing that could end a header line.
+fn good_token(text: str, shortest: u64) -> bool {
+    if text.len() < shortest || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let fine = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !fine { return false }
+    }
+    true
+}
+
+/// `name` or `name:port`.
+fn split_host(host: str) -> (str, u32) {
+    let at = try { host.find(":")? } catch { std.NotFound { .. } => { return (host.clone(), 443) } }
+    let port: u64 = try { std.num.parse_u64(host[at + 1..host.len()].clone())? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    (host[0..at].clone(), if port > 0 && port < 65536 { port.to_u32() } else { 443 })
+}
+
+fn say(status: str) needs { std.sys.Env, std.sys.Fs } {
+    try { std.sys.write_text("${home_dir()}/data/status.txt", status)? } catch { std.sys.IoError { .. } => {} }
+}
+
+/// The key is sent only to the gateway it was saved for.
+fn have_key() -> bool needs { Mac, std.sys.Env, std.Unsafe } {
+    let pin = pref("pin")
+    !pin.is_empty() && pref("keypin") == pin && key_exists()
+}
+
+/// One GET under `/proxy/network/api/`. `.None` after saying why not.
+fn get(path: str, key: str) -> Option<Vec<u8>> needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let host = pref("host")
+    let pin = pref("pin")
+    let (name, port) = split_host(host)
+    let request = std.bytes.of_str("GET /proxy/network/api/$path HTTP/1.0\r\nHost: $name\r\nX-API-KEY: $key\r\nAccept-Encoding: identity\r\n\r\n")
+    let reply = exchange(name, port, pin, request.view_of())
+    if reply.seen.is_empty() {
+        say("gateway unreachable")
+    } else if reply.seen != pin {
+        say("gateway certificate changed, not sending the key")
+    } else if reply.status == 401 || reply.status == 403 {
+        say("gateway rejected the API key")
+    } else if reply.status == 404 {
+        say("no UniFi Network API at this address")
+    } else if reply.status != 200 {
+        say("gateway answered HTTP ${reply.status}")
+    } else {
+        return .Some(reply.body.clone())
+    }
+    .None
+}
+
+fn refresh() needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if pref("host").is_empty() || pref("pin").is_empty() {
+        say("not set up yet")
+        return
+    }
+    if !have_key() {
+        say("no API key for this gateway")
+        return
+    }
+    let key = read_key()
+    if !good_token(key, 16) {
+        say("could not read the key")
+        return
+    }
+    let site = pref("site")
+    if site.is_empty() { site = "default" }
+    let .Some(devices) = get("s/$site/stat/device", key) else { return }
+    let .Some(stations) = get("s/$site/stat/sta", key) else { return }
+    let (name, _) = split_host(pref("host"))
+    try {
+        let net = convert(devices.view_of(), stations.view_of(), name, pref("iot"), now_text())?
+        std.sys.write_text("${home_dir()}/data/network.json", std.json.encode(net))?
+        say("live")
+    } catch {
+        std.json.Bad { .. } => say("could not read the gateway's answer"),
+        std.sys.IoError { .. } => say("could not save the snapshot"),
+    }
+}
+
+fn next_site(now: str, key: str) -> Option<str> needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let .Some(body) = get("self/sites", key) else { return .None }
+    let names: Vec<str> = []
+    try {
+        let list = std.json.Cursor.new(body.view_of()).field("data")?
+        loop {
+            match list.next_elem()? {
+                .Some(c) => {
+                    let name = text_of(c, "name")
+                    if good_token(name, 1) { names.push(move name) }
+                }
+                .None => break
+            }
+        }
+    } catch { std.json.Bad { .. } => {} }
+    if names.len() == 0 { return .None }
+    names.sort()
+    let at: u64 = 0
+    for i in 0..names.len() { if names[i] == now { at = i + 1 } }
+    .Some(names[at % names.len()].clone())
+}
+
+/// `verb` is empty (refresh), probe, trust, savekey, site or iot.
+fn run_helper(verb: str, value: str) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let _ = Mac.umask(63)
+    try { std.sys.Fs.make_dir_all("${home_dir()}/data")? } catch { std.sys.IoError { .. } => {} }
+    match verb {
+        "probe" => {
+            set_pref("seenpin", "")
+            if !good_host(value) {
+                set_pref("note", "that is not a host name or IP address")
+                return
+            }
+            set_pref("note", "looking for the gateway...")
+            let (name, port) = split_host(value)
+            let empty: Vec<u8> = []
+            let reply = exchange(name, port, "", empty.view_of())
+            if reply.seen.is_empty() {
+                set_pref("note", "nothing answered at $value")
+                return
+            }
+            set_pref("seenhost", value)
+            set_pref("seenpin", reply.seen)
+            set_pref("note", "check the fingerprint, then trust it")
+        }
+        "trust" => {
+            let seen = pref("seenpin")
+            if seen.is_empty() { return }
+            set_pref("host", pref("seenhost"))
+            set_pref("pin", seen)
+            set_pref("seenpin", "")
+            set_pref("site", "default")
+            try { std.sys.Fs.remove("${home_dir()}/data/network.json")? } catch { std.sys.IoError { .. } => {} }
+            if have_key() {
+                set_pref("note", "trusted")
+                refresh()
+            } else {
+                say("no API key for this gateway")
+                set_pref("note", "trusted. now paste an API key")
+            }
+        }
+        "savekey" => {
+            let pin = pref("pin")
+            if pin.is_empty() {
+                set_pref("note", "trust a gateway first")
+                return
+            }
+            let key = clipboard().trim().clone()
+            if !good_token(key, 16) {
+                set_pref("note", "the clipboard does not hold an API key")
+                return
+            }
+            if !save_key(key) {
+                set_pref("note", "the Keychain refused the key")
+                return
+            }
+            set_pref("keypin", pin)
+            set_pref("note", "key saved to the Keychain")
+            refresh()
+        }
+        "site" => {
+            if !have_key() {
+                set_pref("note", "save an API key first")
+                return
+            }
+            let now = pref("site")
+            let .Some(site) = next_site(now, read_key()) else {
+                set_pref("note", "could not list the sites")
+                return
+            }
+            set_pref("site", site)
+            set_pref("note", "showing site $site")
+            refresh()
+        }
+        "iot" => {
+            set_pref("iot", value)
+            set_pref("note", "saved")
+            refresh()
+        }
+        _ => refresh()
+    }
+}
+
+test "hosts and keys are checked before use" {
+    assert good_host("192.168.1.1") && good_host("unifi.local:8443") && !good_host("a b") && !good_host("-x") && !good_host("a/b")
+    assert good_token("abcdefgh12345678", 16) && !good_token("abcdefgh\r\n12345678", 16) && !good_token("short", 16)
+    let (name, port) = split_host("gw:8443")
+    assert name == "gw" && port == 8443
+}

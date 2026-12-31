@@ -1,0 +1,148 @@
+namespace orbit
+
+// The settings screen. Gateway and IoT choices live in macOS preferences, the API key in the
+// Keychain; every change is made by a helper process (helper.blood).
+
+pub struct Setup {
+    host: str
+    site: str
+    iot: str
+    /// The pinned fingerprint, empty until a gateway is trusted.
+    trusted: str
+    /// A fingerprint looked up but not yet accepted.
+    seen: str
+    note: str
+    has_key: bool
+}
+
+fn no_setup() -> Setup { Setup { host: "", site: "default", iot: "", trusted: "", seen: "", note: "", has_key: false } }
+
+/// What the buttons on the settings screen ask the helper to do.
+@derive(Copy, Eq) pub enum Action { Probe, Trust, SaveKey, NextSite, SaveIot }
+
+fn read_setup() -> Setup needs { Mac, std.sys.Env, std.Unsafe } {
+    let app = cf(domain())
+    // Another process writes these: drop the cached values first.
+    let _ = Mac.pref_sync(app)
+    Mac.release(app)
+    let site = pref("site")
+    Setup {
+        host: pref("host"), site: if site.is_empty() { "default" } else { move site }, iot: pref("iot"),
+        trusted: pref("pin"), seen: pref("seenpin"), note: pref("note"), has_key: have_key(),
+    }
+}
+
+/// Collects helpers that have finished, so they do not linger as zombies.
+fn reap() needs { Mac } {
+    let status: i32 = 0
+    // -1 is any child, 1 is WNOHANG.
+    while Mac.waitpid(-1, mut status, 1) > 0 {}
+}
+
+/// Starts a detached copy of this program to do one job.
+fn helper(me: str, verb: str, value: str) needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(me)
+    std.sys.arg(mut cmd, "--helper")
+    std.sys.arg(mut cmd, verb)
+    std.sys.arg(mut cmd, value)
+    try {
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true })?
+        match move child.detach() {
+            .Ok(_) => {}
+            // Only Windows can fail here; stop the child and carry on.
+            .Err(failed) => {
+                let std.sys.IoDetachError { child: orphan, error: _ } = move failed
+                orphan.abort()
+            }
+        }
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("orbit: could not start the helper")
+        }
+    }
+}
+
+// Where the buttons sit; `draw` paints them and `settings_hit` finds them.
+const LEFT: f32 = 400.0
+const PROBE_Y: f32 = 184.0
+const TRUST_Y: f32 = 282.0
+const KEY_Y: f32 = 374.0
+const SITE_Y: f32 = 456.0
+const IOT_Y: f32 = 548.0
+const CLOSE_Y: f32 = 650.0
+const BUTTON_W: f32 = 150.0
+
+fn button(mut v: ui.View<Msg>, x: f32, y: f32, text: str, ready: bool, seed: f32) {
+    if ready {
+        stamp(mut v, x, y, BUTTON_W, 30.0, seed)
+    } else {
+        block(mut v, x, y, BUTTON_W, 30.0, paper(0.06))
+    }
+    write(mut v, x + (BUTTON_W - width(text, 12.0)) / 2.0, y + 8.0, text, 12.0, if ready { ground() } else { paper(0.3) })
+}
+
+fn settings_labels(s: State, mut v: ui.View<Msg>) {
+    let big = ui.Font.sized(30.0, ui.FACE_BOLD)
+    let _ = v.paint_text("SETTINGS", ui.PaintText { at: ui.Rect.new(LEFT, 36.0, 400.0, 40.0), color: red(1.0), font: big })
+    scrawl(mut v, LEFT, 78.0, 172.0)
+
+    write(mut v, LEFT, 112.0, "1  gateway address", 13.0, paper(0.92))
+    write(mut v, LEFT, 132.0, "the IP or name of your UniFi console, for example 192.168.1.1", 11.0, paper(0.45))
+    button(mut v, LEFT, PROBE_Y, "check gateway", true, 2.0)
+
+    write(mut v, LEFT, 234.0, "2  certificate", 13.0, paper(0.92))
+    if !s.setup.seen.is_empty() {
+        write(mut v, LEFT, 256.0, s.setup.seen, 11.0, hot(1.0))
+        button(mut v, LEFT, TRUST_Y, "trust it", true, 5.0)
+        write(mut v, LEFT + 168.0, TRUST_Y + 9.0, "only on a network you know is yours", 11.0, paper(0.45))
+    } else if !s.setup.trusted.is_empty() {
+        write(mut v, LEFT, 256.0, s.setup.trusted, 11.0, paper(0.7))
+        write(mut v, LEFT, 276.0, "trusted. the key is only sent to a gateway with this fingerprint.", 11.0, paper(0.45))
+    } else {
+        write(mut v, LEFT, 256.0, "check the gateway first.", 11.0, paper(0.45))
+    }
+
+    write(mut v, LEFT, 334.0, "3  API key", 13.0, paper(0.92))
+    write(mut v, LEFT, 352.0, "create one in UniFi under Integrations, copy it, then press:", 11.0, paper(0.45))
+    button(mut v, LEFT, KEY_Y, "paste key", !s.setup.trusted.is_empty(), 9.0)
+    write(mut v, LEFT + 168.0, KEY_Y + 9.0, if s.setup.has_key { "a key is saved in your Keychain" } else { "no key saved for this gateway" }, 11.0,
+        if s.setup.has_key { paper(0.8) } else { hot(1.0) })
+
+    write(mut v, LEFT, 434.0, "4  site", 13.0, paper(0.92))
+    button(mut v, LEFT, SITE_Y, "next site", s.setup.has_key, 12.0)
+    write(mut v, LEFT + 168.0, SITE_Y + 9.0, "showing: ${s.setup.site}", 11.0, paper(0.8))
+
+    write(mut v, LEFT, 500.0, "5  IoT devices", 13.0, paper(0.92))
+    write(mut v, LEFT, 518.0, "part of the network or Wi-Fi name, or an address prefix. empty: \"iot\"", 11.0, paper(0.45))
+    button(mut v, LEFT + 396.0, IOT_Y, "save", true, 15.0)
+
+    write(mut v, LEFT, 604.0, s.setup.note, 12.0, hot(1.0))
+    write(mut v, LEFT, CLOSE_Y, "▸ close settings", 12.0, paper(0.92))
+}
+
+/// The two text fields. They are laid out in flow, so spacers put them under their labels.
+fn settings_fields(s: State, mut v: ui.View<Msg>) {
+    let look = v.style(ui.Style {
+        pad: ui.Insets.xy(10.0, 6.0), radius: 3.0
+        bg: .Some(ui.Color.from_rgb(1447446u32, 1.0)), color: .Some(paper(1.0)), border_w: 1.0, border: .Some(red(0.8))
+    })
+    let spec = ui.FieldSpec { w: ui.Sizing.fixed(380.0), h: ui.Sizing.fixed(30.0), style: look, font: .Some(ui.Font.sized(13.0, ui.FACE_MONO)) }
+    v.col("form", ui.Box { pad: ui.Insets.xy(LEFT, 0.0), w: ui.Sizing.fixed(WIN_W), h: ui.Sizing.fixed(WIN_H) }) { mut v =>
+        v.col("s1", ui.Box { h: ui.Sizing.fixed(148.0), w: ui.Sizing.fixed(380.0) }) { mut _v => }
+        v.text_field("host", "Gateway address", s.host_field, spec, { move c => Msg.HostEdit(move c) })
+        v.col("s2", ui.Box { h: ui.Sizing.fixed(IOT_Y - 178.0), w: ui.Sizing.fixed(380.0) }) { mut _v => }
+        v.text_field("iot", "IoT network or address prefix", s.iot_field, spec, { move c => Msg.IotEdit(move c) })
+    }
+}
+
+fn settings_hit(x: f32, y: f32) -> Hit {
+    let on_button = x >= LEFT && x <= LEFT + BUTTON_W
+    if on_button && y >= PROBE_Y && y <= PROBE_Y + 30.0 { return .Do(.Probe) }
+    if on_button && y >= TRUST_Y && y <= TRUST_Y + 30.0 { return .Do(.Trust) }
+    if on_button && y >= KEY_Y && y <= KEY_Y + 30.0 { return .Do(.SaveKey) }
+    if on_button && y >= SITE_Y && y <= SITE_Y + 30.0 { return .Do(.NextSite) }
+    if x >= LEFT + 396.0 && x <= LEFT + 396.0 + BUTTON_W && y >= IOT_Y && y <= IOT_Y + 30.0 { return .Do(.SaveIot) }
+    if x >= LEFT - 6.0 && x <= LEFT + 130.0 && y >= CLOSE_Y - 8.0 && y <= CLOSE_Y + 22.0 { return .Settings }
+    .Idle
+}
+

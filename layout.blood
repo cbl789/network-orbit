@@ -1,0 +1,114 @@
+namespace orbit
+
+// Where everything goes, for any number of UniFi devices and clients.
+
+pub struct Plan {
+    x: Vec<f32>
+    y: Vec<f32>
+    /// How much each hub and its moons are shrunk, 1 for a small network.
+    scale: Vec<f32>
+    /// Clients on this hub that did not fit.
+    more: Vec<u64>
+    /// Each client's place round its hub, or -1 when it is not shown.
+    slot: Vec<i64>
+    /// How many clients share each hub's places.
+    count: Vec<u64>
+}
+
+fn no_plan() -> Plan { Plan { x: [], y: [], scale: [], more: [], slot: [], count: [] } }
+
+/// Up to five hubs have hand-picked places.
+fn fixed_spot(i: u64) -> (f32, f32) {
+    match i {
+        0 => (578.0, 262.0)
+        1 => (905.0, 487.0)
+        2 => (975.0, 152.0)
+        3 => (545.0, 580.0)
+        _ => (770.0, 90.0)
+    }
+}
+
+/// How many clients a hub of this size can show around itself.
+fn room(scale: f32) -> u64 {
+    if scale >= 0.8 { 16 } else if scale >= 0.55 { 9 } else if scale >= 0.4 { 6 } else { 0 }
+}
+
+/// Lays the network out. Clients matching the filter get the places first; `page` turns to the
+/// next batch on hubs that have more than fit.
+fn arrange(net: Net, filter: Filter, page: u64) -> Plan {
+    let plan = no_plan()
+    let n = net.hubs.len()
+    let cols: u64 = 1
+    while cols * cols * 2 < n * 3 { cols += 1 }
+    let rows = if n == 0 { 1 } else { (n + cols - 1) / cols }
+    let cell_w = 830.0 / cols.to_f32()
+    let cell_h = 630.0 / rows.to_f32()
+    for i in 0..n {
+        if n <= 5 {
+            let (x, y) = fixed_spot(i)
+            plan.x.push(x)
+            plan.y.push(y)
+            plan.scale.push(1.0)
+        } else {
+            let col = i % cols
+            let row = i / cols
+            // Every other row is nudged, so it reads less like a table.
+            let nudge: f32 = if row % 2 == 0 { -12.0 } else { 12.0 }
+            plan.x.push(355.0 + (col.to_f32() + 0.5) * cell_w + nudge)
+            plan.y.push(12.0 + (row.to_f32() + 0.5) * cell_h)
+            plan.scale.push(std.num.max<f32>(0.25, std.num.min<f32>(1.0, std.num.min<f32>(cell_w / 360.0, cell_h / 320.0))))
+        }
+    }
+    for _ in 0..net.clients.len() { plan.slot.push(-1) }
+    for h in 0..n {
+        let order: Vec<u64> = []
+        for pass in 0..2 {
+            for i in 0..net.clients.len() {
+                if net.clients[i].hub == h && shown(net.clients[i], filter) == (pass == 0) { order.push(i) }
+            }
+        }
+        let fits = room(plan.scale[h])
+        let total = order.len()
+        let count = std.num.min<u64>(fits, total)
+        plan.count.push(count)
+        plan.more.push(total - count)
+        if count == 0 { continue }
+        let pages = (total + count - 1) / count
+        let first = (page % pages) * count
+        for k in 0..count {
+            if first + k < total { plan.slot[order[first + k]] = k.to_i64() }
+        }
+    }
+    plan
+}
+
+/// The count on a hub of what is not drawn; empty when everything is.
+fn more_label(p: Plan, h: u64) -> str {
+    let n = p.more[h]
+    if n == 0 { "" } else if p.count[h] == 0 { "$n" } else { "+$n" }
+}
+/// It sits on the hub itself, where no moon can collide with it.
+fn more_spot(p: Plan, h: u64) -> (f32, f32) { (p.x[h], p.y[h] - 7.0) }
+
+test "a big network is laid out inside the window, with the overflow counted" {
+    let hubs: Vec<Hub> = []
+    let clients: Vec<Client> = []
+    for i in 0..14 {
+        hubs.push(Hub { id: "h$i", name: "h", role: "switch", ip: "", link: "", up: "", parent: 0, wireless: false })
+    }
+    for i in 0..300 {
+        clients.push(Client { id: "c$i", name: "c", hub: i % 14, ip: "", net: "", signal: 0, rate: 0, iot: false })
+    }
+    let net = Net { taken: "", hubs: move hubs, clients: move clients }
+    let p = arrange(net, .All, 0)
+    let drawn: u64 = 0
+    for i in 0..300 { if p.slot[i] >= 0 { drawn += 1 } }
+    let hidden: u64 = 0
+    for h in 0..14 {
+        assert p.x[h] > 340.0 && p.x[h] < 1200.0 && p.y[h] > 0.0 && p.y[h] < 650.0
+        hidden += p.more[h]
+    }
+    assert drawn + hidden == 300
+    let next = arrange(net, .All, 1)
+    assert p.slot[0] >= 0 && next.slot[0] < 0
+}

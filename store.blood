@@ -1,0 +1,144 @@
+namespace orbit
+
+// Settings in macOS preferences, the API key in the login Keychain, the key read from the
+// clipboard. The environment can point all three elsewhere, which is how they are tested.
+
+fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } { std.sys.Env.var(name) ?? fallback.clone() }
+
+fn domain() -> str needs { std.sys.Env } { env_or("ORBIT_DOMAIN", "local.network-orbit") }
+fn service() -> str needs { std.sys.Env } { env_or("ORBIT_SERVICE", "network-orbit-unifi") }
+
+/// Where the snapshot and status are cached.
+fn home_dir() -> str needs { std.sys.Env } {
+    let user = std.sys.Env.var("HOME") ?? "."
+    env_or("ORBIT_HOME", "$user/Library/Application Support/Network Orbit")
+}
+
+fn from_cf(string: u64) -> str needs { Mac } {
+    if string == 0 { return "" }
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    if Mac.chars(string, mut buf, UTF8) == 0 { return "" }
+    let n: u64 = 0
+    while n < buf.len() && buf[n] != 0 { n += 1 }
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "" }
+}
+
+fn pref(key: str) -> str needs { Mac, std.sys.Env } {
+    let k = cf(key)
+    let app = cf(domain())
+    let value = Mac.pref_copy(k, app)
+    let text = from_cf(value)
+    if value != 0 { Mac.release(value) }
+    Mac.release(k)
+    Mac.release(app)
+    move text
+}
+
+fn set_pref(key: str, value: str) needs { Mac, std.sys.Env } {
+    let k = cf(key)
+    let v = cf(value)
+    let app = cf(domain())
+    Mac.pref_set(k, v, app)
+    let _ = Mac.pref_sync(app)
+    Mac.release(k)
+    Mac.release(v)
+    Mac.release(app)
+}
+
+fn new_dictionary() -> u64 needs { Mac } {
+    Mac.dictionary(0, 0, Mac.dlsym(std.u64.MAX - 1, c"kCFTypeDictionaryKeyCallBacks"), Mac.dlsym(std.u64.MAX - 1, c"kCFTypeDictionaryValueCallBacks"))
+}
+
+/// The Keychain query for the one item this app owns.
+fn key_query() -> u64 needs { Mac, std.sys.Env, std.Unsafe } {
+    let query = new_dictionary()
+    let name = cf(service())
+    let account = cf("orbit")
+    Mac.set(query, constant(c"kSecClass"), constant(c"kSecClassGenericPassword"))
+    Mac.set(query, constant(c"kSecAttrService"), name)
+    Mac.set(query, constant(c"kSecAttrAccount"), account)
+    Mac.release(name)
+    Mac.release(account)
+    query
+}
+
+/// Whether a key is stored. Asks for attributes only, so macOS never has to prompt.
+fn key_exists() -> bool needs { Mac, std.sys.Env, std.Unsafe } {
+    let query = key_query()
+    Mac.set(query, constant(c"kSecReturnAttributes"), constant(c"kCFBooleanTrue"))
+    let found: u64 = 0
+    let status = Mac.item_find(query, mut found)
+    if found != 0 { Mac.release(found) }
+    Mac.release(query)
+    status == 0
+}
+
+fn read_key() -> str needs { Mac, std.sys.Env, std.Unsafe } {
+    let query = key_query()
+    Mac.set(query, constant(c"kSecReturnData"), constant(c"kCFBooleanTrue"))
+    let found: u64 = 0
+    let status = Mac.item_find(query, mut found)
+    Mac.release(query)
+    if status != 0 || found == 0 { return "" }
+    let text = data_text(found)
+    Mac.release(found)
+    move text
+}
+
+fn data_text(data: u64) -> str needs { Mac } {
+    let n = Mac.data_length(data)
+    if n <= 0 || n > 4096 { return "" }
+    let bytes: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    Mac.data_bytes(data, 0, n, mut bytes)
+    try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "" }
+}
+
+fn save_key(key: str) -> bool needs { Mac, std.sys.Env, std.Unsafe } {
+    let query = key_query()
+    let secret = Mac.data(0, std.bytes.of_str(key).view_of())
+    let status: i32 = if key_exists() {
+        let changes = new_dictionary()
+        Mac.set(changes, constant(c"kSecValueData"), secret)
+        let done = Mac.item_update(query, changes)
+        Mac.release(changes)
+        done
+    } else {
+        Mac.set(query, constant(c"kSecValueData"), secret)
+        Mac.item_add(query, 0)
+    }
+    Mac.release(secret)
+    Mac.release(query)
+    status == 0
+}
+
+fn clipboard() -> str needs { Mac, std.sys.Env } {
+    let name = cf(env_or("ORBIT_PASTEBOARD", "com.apple.pasteboard.clipboard"))
+    let board: u64 = 0
+    let made = Mac.board(name, mut board)
+    Mac.release(name)
+    if made != 0 || board == 0 { return "" }
+    let _ = Mac.board_sync(board)
+    let id: u64 = 0
+    let text = ""
+    if Mac.board_item(board, 1, mut id) == 0 {
+        let flavor = cf("public.utf8-plain-text")
+        let data: u64 = 0
+        if Mac.board_data(board, id, flavor, mut data) == 0 && data != 0 {
+            text = data_text(data)
+            Mac.release(data)
+        }
+        Mac.release(flavor)
+    }
+    Mac.release(board)
+    move text
+}
+
+/// Local time as "31 Dec 2030, 14:05:09".
+fn now_text() -> str needs { Mac } {
+    let at = Mac.time(0)
+    let tm: Vec<u8> = Vec.filled(128, 0u8)
+    let _ = Mac.local(mut at, mut tm)
+    let buf: Vec<u8> = Vec.filled(64, 0u8)
+    let n = Mac.strftime(mut buf, c"%d %b %Y, %H:%M:%S", tm.view_of())
+    try { std.text.from_utf8_slice(buf[0..n])? } catch { std.Malformed { .. } => "" }
+}

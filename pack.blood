@@ -1,0 +1,155 @@
+namespace orbit
+
+// The app icon and the `.app` bundle: `orbit --pack [DIR]`. The icon is drawn with the same heart
+// as the veins design, then cut to shape, scaled and written as an `.icns` here.
+
+const ICON_PT: f32 = 512.0
+
+fn icon_art(_s: State, mut v: ui.View<Msg>) {
+    let back = v.style(ui.Style { bg: .Some(ground()) })
+    v.col("icon", ui.Box { style: back, w: ui.Sizing.fixed(ICON_PT), h: ui.Sizing.fixed(ICON_PT) }) { mut v =>
+        for g in 0..26 {
+            let f = g.to_f32()
+            dot(mut v, 256.0, 270.0, 250.0 - f * 8.0, red(0.0045))
+        }
+        // Arteries leaving for the corners.
+        let ends: [(f32, f32, f32); 6] = [
+            (40.0, 150.0, 3.0), (30.0, 370.0, 11.0), (150.0, 490.0, 17.0),
+            (385.0, 488.0, 23.0), (486.0, 350.0, 31.0), (478.0, 130.0, 41.0),
+        ]
+        for i in 0..6 {
+            let (x, y, seed) = ends[i]
+            for k in 0..4 {
+                let p = 0.45 + k.to_f32() * 0.13
+                let (px, py) = route(256.0, 276.0, x, y, seed, 30.0, p)
+                let along = std.f32.atan2(y - 276.0, x - 256.0)
+                let side: f32 = if k % 2 == 0 { 0.9 } else { -0.9 }
+                twig(mut v, px, py, along + side, 30.0 + noise(seed + k.to_f32()) * 40.0, 3.4, seed + k.to_f32() * 7.0, crimson(1.0))
+            }
+            vessel(mut v, 256.0, 276.0, x, y, seed, 30.0, 17.0, 5.0, 1.0, false, false)
+        }
+        heart(mut v, 256.0, 280.0, 104.0, 0.0, false)
+    }
+}
+
+/// How much of pixel `(x, y)` lies inside the macOS icon shape on a 1024 canvas.
+fn coverage(x: f32, y: f32) -> f32 {
+    let half: f32 = 412.0
+    let round: f32 = 186.0
+    let dx = std.num.max<f32>(0.0, std.f32.abs(x - 512.0) - (half - round))
+    let dy = std.num.max<f32>(0.0, std.f32.abs(y - 512.0) - (half - round))
+    std.num.max<f32>(0.0, std.num.min<f32>(1.0, round + 0.5 - std.f32.sqrt(dx * dx + dy * dy)))
+}
+
+/// Cuts the square render to the icon shape, leaving the margin transparent.
+fn cut(mut art: image.Image) {
+    let w = art.w.to_u64()
+    for y in 0..art.h.to_u64() {
+        for x in 0..w {
+            let c = coverage(x.to_f32() + 0.5, y.to_f32() + 0.5)
+            let at = (y * w + x) * 4
+            if c <= 0.0 {
+                art.pixels[at] = 0
+                art.pixels[at + 1] = 0
+                art.pixels[at + 2] = 0
+            }
+            art.pixels[at + 3] = (c * 255.0).to_u8()
+        }
+    }
+}
+
+/// An `.icns` is a list of tagged PNGs.
+fn icns(art: image.Image) -> Vec<u8> fails { image.Error } {
+    let kinds: [(str, u32); 10] = [
+        ("icp4", 16), ("icp5", 32), ("ic11", 32), ("ic12", 64), ("ic07", 128),
+        ("ic08", 256), ("ic13", 256), ("ic09", 512), ("ic14", 512), ("ic10", 1024),
+    ]
+    let body = std.bytes.Bytes.new()
+    for i in 0..10 {
+        let (tag, size) = kinds[i]
+        let png = if size == art.w {
+            image.png.encode(art)?
+        } else {
+            let small = image.resize(art, size, size)?
+            image.png.encode(small)?
+        }
+        body.push_str(tag)
+        body.push_u32_be((png.len() + 8).to_u32())
+        body.push_bytes(png)
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_str("icns")
+    out.push_u32_be((body.len() + 8).to_u32())
+    out.push_bytes(body.view_of())
+    std.bytes.Bytes.into_vec(move out)
+}
+
+fn info_plist() -> str {
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+      <key>CFBundleName</key><string>Network Orbit</string>
+      <key>CFBundleDisplayName</key><string>Network Orbit</string>
+      <key>CFBundleIdentifier</key><string>local.network-orbit</string>
+      <key>CFBundleExecutable</key><string>orbit</string>
+      <key>CFBundleIconFile</key><string>AppIcon</string>
+      <key>CFBundlePackageType</key><string>APPL</string>
+      <key>CFBundleShortVersionString</key><string>0.1.0</string>
+      <key>CFBundleVersion</key><string>1</string>
+      <key>NSHighResolutionCapable</key><true/>
+      <key>NSLocalNetworkUsageDescription</key><string>Reads your devices from your UniFi gateway.</string>
+    </dict></plist>
+    """
+}
+
+/// Renders the icon artwork to a PNG at `path`.
+fn render_icon(s: State, path: str) -> bool needs { ui.WindowHost } {
+    let sh = ui.Window.open(ICON_PT, ICON_PT, "icon", .Dark, .Headless)
+    if !sh.is_open() { return false }
+    defer sh.close()
+    let scene = ui.Scene.new<Msg>(ICON_PT, ICON_PT)
+    for _ in 0..3 {
+        let kind = scene.step_host(s, mut sh)
+        let _ = sh.present_offscreen(mut scene, kind, true)
+    }
+    sh.screenshot(path)
+}
+
+/// Builds `dir/Network Orbit.app` from this running binary.
+fn pack(mut s: State, dir: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, ui.WindowHost } {
+    if s.me.is_empty() { return 1 }
+    let app = "$dir/Network Orbit.app"
+    let shot_path = "$dir/icon.png"
+    s.icon = true
+    try {
+        std.sys.Fs.make_dir_all("$app/Contents/MacOS")?
+        std.sys.Fs.make_dir_all("$app/Contents/Resources")?
+        if !render_icon(s, shot_path) { return 1 }
+        let art = image.decode(std.sys.Fs.read(shot_path)?, image.Caps { max_pixels: 4194304, max_chunks: 4096 })?
+        cut(mut art)
+        std.sys.Fs.write(shot_path, image.png.encode(art)?)?
+        std.sys.Fs.write("$app/Contents/Resources/AppIcon.icns", icns(art)?)?
+        std.sys.write_text("$app/Contents/Info.plist", info_plist())?
+        let _ = std.sys.Fs.copy_file(s.me, "$app/Contents/MacOS/orbit")?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("orbit: could not write the bundle")
+            return 1
+        }
+        image.Error.Malformed | image.Error.Unsupported | image.Error.PixelLimit { .. } => {
+            std.sys.Stdio.eprintln("orbit: could not make the icon")
+            return 1
+        }
+    }
+    // An ad-hoc signature over the whole bundle, so macOS sees one app.
+    let sign = std.sys.command("/usr/bin/codesign")
+    for a in ["--force", "--sign", "-", app.clone()] { std.sys.arg(mut sign, a) }
+    try {
+        let _ = std.sys.Process.run(sign)?
+    } catch {
+        std.sys.IoError { .. } => { return 1 }
+        std.sys.Nonzero { .. } => { return 1 }
+    }
+    0
+}

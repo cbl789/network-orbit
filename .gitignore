@@ -1,0 +1,12 @@
+# Allow only what is listed, so no cache, build output or screenshot of a real network slips in.
+*
+!.gitignore
+!README.md
+!AGENTS.md
+!package.blood
+!package.lock
+!*.blood
+!docs/
+!docs/*.png
+shot.png
+!.gitattributes

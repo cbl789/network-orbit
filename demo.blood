@@ -1,0 +1,56 @@
+namespace orbit
+
+// A made-up network, for screenshots and for trying the app without a gateway.
+
+fn demo_hub(id: str, name: str, role: str, ip: str, link: str, parent: u64, wireless: bool) -> Hub {
+    Hub { id: id.clone(), name: name.clone(), role: role.clone(), ip: ip.clone(), link: link.clone(), up: "12 days", parent: parent, wireless: wireless }
+}
+
+fn demo_net() -> Net {
+    let hubs: Vec<Hub> = [
+        demo_hub("g", "gateway", "gateway", "192.168.1.1", "connected to the internet", 0, false),
+        demo_hub("a", "ap-upstairs", "access point", "192.168.1.2", "wireless uplink to gateway", 0, true),
+        demo_hub("s", "office-switch", "switch", "192.168.1.3", "wired to ap-upstairs", 1, false),
+    ]
+    // Name, hub, signal (0 is a cable), bytes per second, IoT.
+    let rows: [(str, u64, i64, i64, bool); 20] = [
+        ("laptop", 0, -48, 420000, false), ("phone", 0, -55, 9000, false), ("tablet", 0, -61, 2000, false),
+        ("tv", 0, -58, 2600000, false), ("speaker", 0, -63, 0, true), ("doorbell", 0, -70, 40000, true),
+        ("thermostat", 0, -66, 300, true), ("printer", 1, -52, 0, false), ("desktop", 1, -45, 180000, false),
+        ("work-laptop", 1, -57, 52000, false), ("vacuum", 1, -68, 800, true), ("dishwasher", 1, -71, 0, true),
+        ("e-reader", 1, -60, 0, false), ("console", 1, -54, 0, false), ("nas", 2, 0, 1200000, false),
+        ("server", 2, 0, 310000, false), ("home-hub", 2, 0, 15000, false), ("camera-1", 2, 0, 260000, true),
+        ("camera-2", 2, 0, 240000, true), ("mini-pc", 2, 0, 700, false),
+    ]
+    let clients: Vec<Client> = []
+    for i in 0..20 {
+        let (name, hub, signal, rate, iot) = rows[i]
+        let last = 20 + i
+        clients.push(Client {
+            id: "c$i", name: name.clone(), hub: hub, ip: if iot { "192.168.20.$last" } else { "192.168.1.$last" },
+            net: if signal == 0 { "cable, 2.5 Gbit/s" } else { "demo-wifi, 5 GHz" }, signal: signal, rate: rate, iot: iot,
+        })
+    }
+    Net { taken: "a made-up network", hubs: move hubs, clients: move clients }
+}
+
+/// The settings screen part way through setting up: 0 nothing yet, 1 fingerprint found,
+/// 2 trusted, 3 done.
+fn demo_setup(step: u64) -> Setup {
+    let s = no_setup()
+    let print = "sha256//47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="
+    if step >= 1 { s.host = "192.168.1.1" }
+    if step == 1 {
+        s.seen = print.clone()
+        s.note = "check the fingerprint, then trust it"
+    }
+    if step >= 2 {
+        s.trusted = print.clone()
+        s.note = "trusted. now paste an API key"
+    }
+    if step >= 3 {
+        s.has_key = true
+        s.note = "key saved to the Keychain"
+    }
+    move s
+}

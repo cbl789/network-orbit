@@ -1,0 +1,195 @@
+namespace orbit
+
+// TLS to the gateway with Apple's CFNetwork, pinned to its public key. Nothing is written to the
+// connection until the key in the certificate matches.
+
+extern service Mac {
+    fn dlsym(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn string(alloc: u64, bytes: [u8], encoding: u32, external: u8) -> u64 = "CFStringCreateWithBytes"
+    fn release(object: u64) = "CFRelease"
+    fn dictionary(alloc: u64, capacity: i64, keys: u64, values: u64) -> u64 = "CFDictionaryCreateMutable"
+    fn set(dict: u64, key: u64, value: u64) = "CFDictionarySetValue"
+    fn pair(alloc: u64, host: u64, port: u32, mut read: u64, mut write: u64) = "CFStreamCreatePairWithSocketToHost"
+    fn read_property(stream: u64, key: u64, value: u64) -> u8 = "CFReadStreamSetProperty"
+    fn read_open(stream: u64) -> u8 = "CFReadStreamOpen"
+    fn write_open(stream: u64) -> u8 = "CFWriteStreamOpen"
+    fn can_write(stream: u64) -> u8 = "CFWriteStreamCanAcceptBytes"
+    fn write_status(stream: u64) -> i64 = "CFWriteStreamGetStatus"
+    fn write(stream: u64, bytes: [u8]) -> i64 = "CFWriteStreamWrite"
+    fn can_read(stream: u64) -> u8 = "CFReadStreamHasBytesAvailable"
+    fn read_status(stream: u64) -> i64 = "CFReadStreamGetStatus"
+    fn read(stream: u64, mut into: [u8]) -> i64 = "CFReadStreamRead"
+    fn copy_property(stream: u64, key: u64) -> u64 = "CFWriteStreamCopyProperty"
+    fn read_close(stream: u64) = "CFReadStreamClose"
+    fn write_close(stream: u64) = "CFWriteStreamClose"
+    fn cert_count(trust: u64) -> i64 = "SecTrustGetCertificateCount"
+    fn cert_at(trust: u64, index: i64) -> u64 = "SecTrustGetCertificateAtIndex"
+    fn cert_data(cert: u64) -> u64 = "SecCertificateCopyData"
+    fn data_length(data: u64) -> i64 = "CFDataGetLength"
+    fn data_bytes(data: u64, from: i64, count: i64, mut into: [u8]) = "CFDataGetBytes"
+    fn sha256(data: [u8], mut digest: [u8]) -> u64 = "CC_SHA256"
+    // Preferences.
+    fn pref_copy(key: u64, app: u64) -> u64 = "CFPreferencesCopyAppValue"
+    fn pref_set(key: u64, value: u64, app: u64) = "CFPreferencesSetAppValue"
+    fn pref_sync(app: u64) -> u8 = "CFPreferencesAppSynchronize"
+    fn chars(string: u64, mut into: [u8], encoding: u32) -> u8 = "CFStringGetCString"
+    // Keychain.
+    fn item_find(query: u64, mut result: u64) -> i32 = "SecItemCopyMatching"
+    fn item_add(attributes: u64, result: u64) -> i32 = "SecItemAdd"
+    fn item_update(query: u64, attributes: u64) -> i32 = "SecItemUpdate"
+    fn data(alloc: u64, bytes: [u8]) -> u64 = "CFDataCreate"
+    // Clipboard.
+    fn board(name: u64, mut out: u64) -> i32 = "PasteboardCreate"
+    fn board_sync(board: u64) -> u32 = "PasteboardSynchronize"
+    fn board_item(board: u64, index: u64, mut id: u64) -> i32 = "PasteboardGetItemIdentifier"
+    fn board_data(board: u64, id: u64, flavor: u64, mut out: u64) -> i32 = "PasteboardCopyItemFlavorData"
+    // Time and files.
+    fn time(out: u64) -> i64 = "time"
+    fn local(mut at: i64, mut tm: [u8]) -> u64 = "localtime_r"
+    fn strftime(mut into: [u8], format: std.ffi.CStr, tm: [u8]) -> u64 = "strftime"
+    fn umask(mode: u16) -> u16 = "umask"
+    fn waitpid(pid: i32, mut status: i32, options: i32) -> i32 = "waitpid"
+}
+
+const UTF8: u32 = 134217984
+
+fn cf(text: str) -> u64 needs { Mac } { Mac.string(0, std.bytes.of_str(text).view_of(), UTF8, 0) }
+
+/// The value of an exported CoreFoundation constant.
+fn constant(name: std.ffi.CStr) -> u64 needs { Mac, std.Unsafe } {
+    let at = Mac.dlsym(std.u64.MAX - 1, name)
+    std.ffi.MutPtr<u64>.from_raw(at).read()
+}
+
+/// The length of a DER element's header and of its contents.
+fn der(b: [u8], at: u64) -> (u64, u64) fails { std.Malformed } {
+    if at + 2 > b.len() { fail std.Malformed { at: at } }
+    let first = b[at + 1].to_u64()
+    if first < 128 { return (2, first) }
+    let n = first - 128
+    if n == 0 || n > 3 || at + 2 + n > b.len() { fail std.Malformed { at: at } }
+    let len: u64 = 0
+    for i in 0..n { len = len * 256 + b[at + 2 + i].to_u64() }
+    (2 + n, len)
+}
+
+/// The SubjectPublicKeyInfo of a certificate, the part a pin covers.
+fn public_key(cert: [u8]) -> Vec<u8> fails { std.Malformed } {
+    let (outer, _) = der(cert, 0)?
+    let (inner, _) = der(cert, outer)?
+    let at = outer + inner
+    // Skip the version (only present as [0]), serial, signature, issuer, validity and subject.
+    if cert[at] == 160 {
+        let (h, n) = der(cert, at)?
+        at += h + n
+    }
+    for _ in 0..5 {
+        let (h, n) = der(cert, at)?
+        at += h + n
+    }
+    let (h, n) = der(cert, at)?
+    if at + h + n > cert.len() { fail std.Malformed { at: at } }
+    cert[at..at + h + n].to_vec()
+}
+
+/// `sha256//base64`, the same form `curl --pinnedpubkey` uses.
+fn fingerprint(trust: u64) -> str needs { Mac } {
+    if Mac.cert_count(trust) < 1 { return "" }
+    let data = Mac.cert_data(Mac.cert_at(trust, 0))
+    if data == 0 { return "" }
+    let n = Mac.data_length(data)
+    let cert: Vec<u8> = Vec.filled(n.to_u64(), 0u8)
+    Mac.data_bytes(data, 0, n, mut cert)
+    Mac.release(data)
+    let spki = try { public_key(cert)? } catch { std.Malformed { .. } => [] }
+    if spki.is_empty() { return "" }
+    let digest: Vec<u8> = Vec.filled(32, 0u8)
+    let _ = Mac.sha256(spki.view_of(), mut digest)
+    "sha256//${std.enc.base64_str(digest.view_of(), .Standard)}"
+}
+
+pub struct Reply {
+    /// The fingerprint the gateway presented, empty when no TLS connection was made.
+    seen: str
+    /// The HTTP status, 0 when no request was sent or no answer came.
+    status: u64
+    body: Vec<u8>
+}
+
+fn pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(20)) }
+
+/// Connects to `host:port`. With an empty `pin` it only reports the fingerprint. Otherwise it
+/// sends `request` if, and only if, the fingerprint is `pin`.
+fn exchange(host: str, port: u32, pin: str, request: [u8]) -> Reply needs { Mac, std.Unsafe, std.sys.Clock } {
+    let reply = Reply { seen: "", status: 0, body: [] }
+    let name = cf(host)
+    let input: u64 = 0
+    let output: u64 = 0
+    Mac.pair(0, name, port, mut input, mut output)
+    Mac.release(name)
+    if input == 0 || output == 0 { return move reply }
+    let tls = Mac.dictionary(0, 0, Mac.dlsym(std.u64.MAX - 1, c"kCFTypeDictionaryKeyCallBacks"), Mac.dlsym(std.u64.MAX - 1, c"kCFTypeDictionaryValueCallBacks"))
+    // The certificate is self-signed: the pin below replaces the usual chain check.
+    Mac.set(tls, constant(c"kCFStreamSSLValidatesCertificateChain"), constant(c"kCFBooleanFalse"))
+    let _ = Mac.read_property(input, constant(c"kCFStreamPropertySSLSettings"), tls)
+    Mac.release(tls)
+    defer {
+        Mac.read_close(input)
+        Mac.write_close(output)
+        Mac.release(input)
+        Mac.release(output)
+    }
+    if Mac.read_open(input) == 0 || Mac.write_open(output) == 0 { return move reply }
+    let ready = false
+    for _ in 0..400 {
+        if Mac.write_status(output) >= 6 { break }
+        if Mac.can_write(output) != 0 {
+            ready = true
+            break
+        }
+        pause()
+    }
+    if !ready { return move reply }
+    let trust = Mac.copy_property(output, constant(c"kCFStreamPropertySSLPeerTrust"))
+    if trust == 0 { return move reply }
+    reply.seen = fingerprint(trust)
+    Mac.release(trust)
+    if pin.is_empty() || reply.seen != pin { return move reply }
+
+    let sent: u64 = 0
+    while sent < request.len() {
+        let n = Mac.write(output, request[sent..request.len()])
+        if n <= 0 { return move reply }
+        sent += n.to_u64()
+    }
+    let all: Vec<u8> = []
+    let chunk: Vec<u8> = Vec.filled(16384, 0u8)
+    let waited: u64 = 0
+    while waited < 400 && all.len() < 33554432 {
+        if Mac.can_read(input) != 0 {
+            let n = Mac.read(input, mut chunk)
+            if n <= 0 { break }
+            for i in 0..n.to_u64() { all.push(chunk[i]) }
+            waited = 0
+        } else if Mac.read_status(input) >= 5 {
+            break
+        } else {
+            waited += 1
+            pause()
+        }
+    }
+    // "HTTP/1.x 200 ...", headers, blank line, body.
+    if all.len() < 12 { return move reply }
+    for i in 9..12 {
+        let c = all[i].to_u64()
+        if c < 48 || c > 57 { return move reply }
+        reply.status = reply.status * 10 + (c - 48)
+    }
+    for i in 0..all.len() - 3 {
+        if all[i] == 13 && all[i + 1] == 10 && all[i + 2] == 13 && all[i + 3] == 10 {
+            reply.body = all[i + 4..all.len()].to_vec()
+            break
+        }
+    }
+    move reply
+}

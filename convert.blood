@@ -1,0 +1,229 @@
+namespace orbit
+
+// Turns UniFi's `stat/device` and `stat/sta` answers into the app's snapshot.
+
+/// One UniFi device as the gateway reports it.
+struct Device {
+    mac: str
+    name: str
+    kind: str
+    ip: str
+    above: str
+    wireless: bool
+    uptime: u64
+}
+
+fn text_of(c: std.json.Cursor, key: str) -> str {
+    try { c.opt_str(key)? ?? "" } catch { std.json.Bad { .. } => "" }
+}
+fn number_of(c: std.json.Cursor, key: str) -> f64 {
+    try { c.opt_f64(key)? ?? 0.0 } catch { std.json.Bad { .. } => 0.0 }
+}
+fn flag_of(c: std.json.Cursor, key: str, fallback: bool) -> bool {
+    try { c.opt_bool(key)? ?? fallback } catch { std.json.Bad { .. } => fallback }
+}
+/// The first of these fields that holds text.
+fn first_text(c: std.json.Cursor, a: str, b: str) -> str {
+    let value = text_of(c, a)
+    if value.is_empty() { text_of(c, b) } else { move value }
+}
+
+fn parse_device(c: std.json.Cursor) -> Device {
+    let d = Device {
+        mac: text_of(c, "mac"), name: first_text(c, "name", "model"), kind: text_of(c, "type"), ip: text_of(c, "ip"),
+        above: "", wireless: false, uptime: number_of(c, "uptime").to_u64(),
+    }
+    if d.name.is_empty() { d.name = d.mac.clone() }
+    for key in ["uplink", "last_uplink"] {
+        try {
+            if c.opt_field(key)? is .Some(up) {
+                if d.above.is_empty() { d.above = text_of(up, "uplink_mac") }
+                if text_of(up, "type") == "wireless" { d.wireless = true }
+            }
+        } catch { std.json.Bad { .. } => {} }
+    }
+    move d
+}
+
+fn is_gateway(d: Device) -> bool { d.kind == "udm" || d.kind == "ugw" || d.kind == "uxg" }
+
+fn index_of(devices: Vec<Device>, mac: str) -> Option<u64> {
+    if mac.is_empty() { return .None }
+    for i in 0..devices.len() { if devices[i].mac == mac { return .Some(i) } }
+    .None
+}
+
+/// Hops up to a device with no known parent, so parents can be listed first.
+fn depth(devices: Vec<Device>, i: u64) -> u64 {
+    let at = i
+    let n: u64 = 0
+    while n < 9 {
+        match index_of(devices, devices[at].above) {
+            .Some(up) => at = up
+            .None => break
+        }
+        n += 1
+    }
+    n
+}
+
+fn ago(seconds: u64) -> str {
+    if seconds >= 172800 {
+        let n = seconds / 86400
+        "$n days"
+    } else if seconds >= 7200 {
+        let n = seconds / 3600
+        "$n hours"
+    } else {
+        let n = seconds / 60
+        "$n minutes"
+    }
+}
+
+fn band(radio: str) -> str {
+    if radio == "ng" { "2.4 GHz" } else if radio == "na" { "5 GHz" } else if radio == "6e" { "6 GHz" } else { "Wi-Fi" }
+}
+
+fn link_speed(mbit: u64) -> str {
+    if mbit >= 1000 {
+        let whole = mbit / 1000
+        let tenth = mbit % 1000 / 100
+        if tenth == 0 { "$whole Gbit/s" } else { "$whole.$tenth Gbit/s" }
+    } else {
+        "$mbit Mbit/s"
+    }
+}
+
+/// `want` is an address prefix (starts with a digit), part of a network or Wi-Fi name, or empty
+/// for "iot".
+fn is_iot(want: str, ip: str, network: str, essid: str) -> bool {
+    if !want.is_empty() && want.byte(0) >= '0' && want.byte(0) <= '9' { return ip.starts_with(want) }
+    let needle = std.text.ascii_lower_str(if want.is_empty() { "iot" } else { want })
+    std.text.ascii_lower_str(network).contains(needle) || std.text.ascii_lower_str(essid).contains(needle)
+}
+
+/// Gateways first, then by distance from the internet, then by name.
+fn comes_before(devices: Vec<Device>, a: u64, b: u64) -> bool {
+    let ga = is_gateway(devices[a])
+    if ga != is_gateway(devices[b]) { return ga }
+    let da = depth(devices, a)
+    let db = depth(devices, b)
+    if da != db { return da < db }
+    let x = devices[a].name
+    let y = devices[b].name
+    for i in 0..std.num.min<u64>(x.len(), y.len()) {
+        if x.byte(i) != y.byte(i) { return x.byte(i) < y.byte(i) }
+    }
+    x.len() < y.len()
+}
+
+fn convert(device_json: [u8], client_json: [u8], host: str, iot: str, taken: str) -> Net fails { std.json.Bad } {
+    let devices: Vec<Device> = []
+    let list = std.json.Cursor.new(device_json).field("data")?
+    loop {
+        match list.next_elem()? {
+            .Some(c) => { if flag_of(c, "adopted", true) { devices.push(parse_device(c)) } }
+            .None => break
+        }
+    }
+
+    let order: Vec<u64> = []
+    for i in 0..devices.len() {
+        let at: u64 = order.len()
+        while at > 0 && comes_before(devices, i, order[at - 1]) { at -= 1 }
+        order.push(0)
+        let k = order.len() - 1
+        while k > at {
+            order[k] = order[k - 1]
+            k -= 1
+        }
+        order[at] = i
+    }
+
+    let hubs: Vec<Hub> = []
+    let macs: Vec<str> = []
+    // Without a UniFi gateway, stand one in so there is still a centre.
+    if order.len() > 0 && !is_gateway(devices[order[0]]) {
+        hubs.push(Hub { id: "gateway", name: "gateway", role: "gateway", ip: host.clone(), link: "connected to the internet", up: "", parent: 0, wireless: false })
+        macs.push("gateway")
+    }
+    for i in 0..order.len() { macs.push(devices[order[i]].mac.clone()) }
+    for i in 0..order.len() {
+        let at = order[i]
+        let first = hubs.len() == 0
+        let parent: u64 = 0
+        for k in 0..macs.len() { if !devices[at].above.is_empty() && macs[k] == devices[at].above { parent = k } }
+        let link = if first {
+            "connected to the internet"
+        } else {
+            let other = if parent < hubs.len() { hubs[parent].name.clone() } else { "the gateway" }
+            if devices[at].wireless { "wireless uplink to $other" } else { "wired to $other" }
+        }
+        hubs.push(Hub {
+            id: devices[at].mac.clone(), name: devices[at].name.clone(),
+            role: if first { "gateway" } else if devices[at].kind == "usw" { "switch" } else { "access point" },
+            ip: if first { host.clone() } else { devices[at].ip.clone() },
+            link: move link, up: ago(devices[at].uptime), parent: if first { 0 } else { parent },
+            wireless: !first && devices[at].wireless,
+        })
+    }
+
+    let clients: Vec<Client> = []
+    let stations = std.json.Cursor.new(client_json).field("data")?
+    loop {
+        match stations.next_elem()? {
+            .Some(c) => {
+                let wired = flag_of(c, "is_wired", false)
+                let via = first_text(c, if wired { "sw_mac" } else { "ap_mac" }, "last_uplink_mac")
+                let hub: u64 = 0
+                for k in 0..macs.len() { if !via.is_empty() && macs[k] == via { hub = k } }
+                let mac = text_of(c, "mac")
+                let name = first_text(c, "name", "hostname")
+                if name.is_empty() {
+                    let tail = if mac.len() > 9 { mac[9..mac.len()].clone() } else { mac.clone() }
+                    name = "unnamed $tail"
+                }
+                let ip = first_text(c, "ip", "last_ip")
+                let essid = text_of(c, "essid")
+                let net = if wired {
+                    let port = number_of(c, "sw_port").to_u64()
+                    let speed = number_of(c, "wired_rate_mbps").to_u64()
+                    let text = "cable"
+                    if port > 0 { text = "$text, port $port" }
+                    if speed > 0 { text = "$text, ${link_speed(speed)}" }
+                    move text
+                } else {
+                    "${if essid.is_empty() { "?" } else { essid.clone() }}, ${band(text_of(c, "radio"))}"
+                }
+                let rate = number_of(c, "tx_bytes-r") + number_of(c, "rx_bytes-r")
+                    + number_of(c, "wired-tx_bytes-r") + number_of(c, "wired-rx_bytes-r")
+                let low = is_iot(iot, ip, text_of(c, "network"), essid)
+                let signal = if wired { 0 } else { number_of(c, "signal").to_i64() }
+                clients.push(Client { id: move mac, name: move name, hub: hub, ip: move ip, net: move net, signal: signal, rate: rate.to_i64(), iot: low })
+            }
+            .None => break
+        }
+    }
+    // By hub, then by address of the device, so places do not jump between fetches.
+    clients.sort_by { a, b => if a.hub != b.hub { a.hub.cmp(b.hub) } else { a.id.cmp(b.id) } }
+    Net { taken: taken.clone(), hubs: move hubs, clients: move clients }
+}
+
+test "devices are ordered from the gateway outwards" {
+    let devices = std.bytes.of_str("{\"data\":[{\"mac\":\"cc\",\"name\":\"Switch\",\"type\":\"usw\",\"ip\":\"192.0.2.3\",\"uptime\":100000,\"uplink\":{\"type\":\"wire\",\"uplink_mac\":\"bb\"}},{\"mac\":\"bb\",\"name\":\"Mesh\",\"type\":\"udm\",\"ip\":\"192.0.2.2\",\"uptime\":900000,\"uplink\":{\"type\":\"wireless\",\"uplink_mac\":\"aa\"}},{\"mac\":\"aa\",\"name\":\"Gate\",\"type\":\"udm\",\"ip\":\"203.0.113.9\",\"uptime\":3000,\"uplink\":{\"type\":\"wire\"}}]}")
+    let stations = std.bytes.of_str("{\"data\":[{\"mac\":\"02:00:00:00:00:02\",\"hostname\":\"nas\",\"is_wired\":true,\"sw_mac\":\"cc\",\"sw_port\":3,\"wired_rate_mbps\":2500,\"ip\":\"192.0.2.11\"},{\"mac\":\"02:00:00:00:00:01\",\"is_wired\":false,\"ap_mac\":\"bb\",\"essid\":\"net\",\"radio\":\"6e\",\"signal\":-51,\"ip\":\"192.0.2.10\",\"tx_bytes-r\":1500.5,\"rx_bytes-r\":600}]}")
+    let n = convert(devices.view_of(), stations.view_of(), "192.0.2.1", "", "now")?
+    assert n.hubs.len() == 3 && n.hubs[0].name == "Gate" && n.hubs[1].name == "Mesh" && n.hubs[2].role == "switch"
+    assert n.hubs[0].ip == "192.0.2.1" && n.hubs[1].wireless && n.hubs[2].parent == 1
+    assert n.clients[0].name == "unnamed 00:00:01" && n.clients[0].rate == 2100 && n.clients[0].net == "net, 6 GHz"
+    assert n.clients[1].hub == 2 && n.clients[1].net == "cable, port 3, 2.5 Gbit/s"
+}
+
+test "a network without a UniFi gateway still has a centre" {
+    let devices = std.bytes.of_str("{\"data\":[{\"mac\":\"aa\",\"name\":\"Sw\",\"type\":\"usw\"},{\"mac\":\"bb\",\"name\":\"AP\",\"type\":\"uap\",\"uplink\":{\"uplink_mac\":\"aa\"}}]}")
+    let stations = std.bytes.of_str("{\"data\":[{\"mac\":\"1\",\"is_wired\":true,\"sw_mac\":\"aa\",\"ip\":\"10.0.9.4\",\"network\":\"LAN\"},{\"mac\":\"2\",\"is_wired\":false,\"ap_mac\":\"bb\",\"ip\":\"10.0.1.5\",\"essid\":\"My-IoT\"}]}")
+    let n = convert(devices.view_of(), stations.view_of(), "192.0.2.1", "", "now")?
+    assert n.hubs.len() == 3 && n.hubs[0].role == "gateway" && n.hubs[1].role == "switch" && n.hubs[2].parent == 1
+    assert !n.clients[0].iot && n.clients[1].iot
+    assert is_iot("10.0.9.", "10.0.9.4", "LAN", "") && is_iot("lan", "10.0.9.4", "LAN", "") && !is_iot("10.0.9.", "10.0.1.5", "", "")
+}

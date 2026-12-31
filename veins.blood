@@ -1,0 +1,396 @@
+namespace orbit
+
+// The second design: the network as a circulatory system. The gateway is a heart, links between
+// UniFi boxes are arteries, and every device hangs on its own vein.
+
+fn crimson(a: f32) -> ui.Color { ui.Color.from_rgb(9308192u32, a) }
+fn clot(a: f32) -> ui.Color { ui.Color.from_rgb(5572627u32, a) }
+
+/// Heartbeats per minute: the busier the network, the faster it beats.
+fn bpm(net: Net) -> u64 {
+    let total: i64 = 0
+    for i in 0..net.clients.len() { total += net.clients[i].rate }
+    if total > 5000000 { 128 } else if total > 1000000 { 104 } else if total > 200000 { 88 } else if total > 30000 { 74 } else { 62 }
+}
+
+fn bump(p: f32, at: f32) -> f32 {
+    let d = (p - at) * 16.0
+    let q = 1.0 + d * d
+    1.0 / (q * q)
+}
+/// The "lub-dub" swell, 0 at rest.
+fn beat(net: Net, t: f32) -> f32 {
+    let p = t * bpm(net).to_f32() / 60.0 % 1.0
+    bump(p, 0.12) + bump(p, 0.36) * 0.6
+}
+
+/// Where device `i` hangs: fanned round its box and swaying a little.
+fn vein_end(plan: Plan, net: Net, i: u64, t: f32) -> (f32, f32) {
+    let (x, y) = place(plan, net, i, 0.0)
+    let f = i.to_f32()
+    (x + std.f32.sin(t * 0.7 + f * 1.9) * 5.0, y + std.f32.cos(t * 0.55 + f * 2.7) * 4.0)
+}
+
+/// A vessel's path at `p` in 0..1: the straight line, pushed sideways by a few unrelated waves so
+/// no two look alike. Both ends stay put.
+fn route(ax: f32, ay: f32, bx: f32, by: f32, seed: f32, wild: f32, p: f32) -> (f32, f32) {
+    let dx = bx - ax
+    let dy = by - ay
+    let len = std.num.max<f32>(1.0, std.f32.sqrt(dx * dx + dy * dy))
+    let env = std.f32.sin(p * 3.14159)
+    let off = env * wild * ((noise(seed + 0.7) - 0.5) * 1.6
+        + std.f32.sin(p * (4.0 + noise(seed) * 4.0) + seed * 1.7) * 0.55
+        + std.f32.sin(p * (10.0 + noise(seed + 2.0) * 7.0) + seed * 3.1) * 0.26
+        + std.f32.sin(p * 27.0 + seed * 5.3) * 0.09)
+    (ax + dx * p - dy / len * off, ay + dy * p + dx / len * off)
+}
+
+/// Lumps and pinches along a vessel.
+fn girth(seed: f32, p: f32) -> f32 {
+    1.0 + 0.16 * std.f32.sin(p * 19.0 + seed * 2.3) + 0.11 * std.f32.sin(p * 43.0 + seed * 4.1)
+}
+
+/// A thin branch that leaves at `(x, y)` in direction `angle`, crooked and tapering.
+fn twig(mut v: ui.View<Msg>, x: f32, y: f32, angle: f32, len: f32, r: f32, seed: f32, ink: ui.Color) {
+    let px = x
+    let py = y
+    let a = angle
+    let n: u64 = 12
+    for k in 0..n {
+        let f = k.to_f32()
+        a += (noise(seed + f * 3.7) - 0.5) * 0.9
+        px += std.f32.cos(a) * len / 12.0
+        py += std.f32.sin(a) * len / 12.0
+        let w = r * (1.0 - f / 13.0)
+        dot(mut v, px, py, w, ink)
+        dot(mut v, px - std.f32.cos(a) * len / 24.0, py - std.f32.sin(a) * len / 24.0, w, ink)
+        // One fork part of the way out.
+        if k == 5 {
+            let side: f32 = if noise(seed + 9.0) > 0.5 { 0.9 } else { -0.9 }
+            let qx = px
+            let qy = py
+            let b = a + side
+            for j in 0..8 {
+                let g = j.to_f32()
+                b += (noise(seed + g * 5.1) - 0.5) * 0.8
+                qx += std.f32.cos(b) * len / 24.0
+                qy += std.f32.sin(b) * len / 24.0
+                dot(mut v, qx, qy, w * 0.7 * (1.0 - g / 10.0), ink)
+            }
+        }
+    }
+}
+
+/// A round, lit vessel from `r0` thick to `r1` thick. Wall, flesh and gleam are drawn as three
+/// whole passes, so the joins stay smooth.
+fn vessel(mut v: ui.View<Msg>, ax: f32, ay: f32, bx: f32, by: f32, seed: f32, wild: f32, r0: f32, r1: f32, lit: f32, broken: bool, picked: bool) {
+    let dx = bx - ax
+    let dy = by - ay
+    let n = (std.f32.sqrt(dx * dx + dy * dy) / 1.9)
+    let count: u64 = std.num.max<f32>(20.0, n).to_u64()
+    for layer in 0..3 {
+        for k in 0..count {
+            let p = k.to_f32() / count.to_f32()
+            if broken && (k / 6) % 2 == 1 { continue }
+            let (x, y) = route(ax, ay, bx, by, seed, wild, p)
+            let r = (r0 + (r1 - r0) * p) * girth(seed, p)
+            match layer {
+                0 => dot(mut v, x, y, r, clot(lit))
+                1 => dot(mut v, x - r * 0.12, y - r * 0.16, r * 0.66, if picked { red(lit) } else { crimson(lit) })
+                _ => dot(mut v, x - r * 0.3, y - r * 0.38, r * 0.2, if picked { paper(0.8) } else { hot(lit * 0.62) })
+            }
+        }
+    }
+}
+
+fn arteries(s: State, mut v: ui.View<Msg>, t: f32) {
+    for i in 1..s.net.hubs.len() {
+        let up = s.net.hubs[i].parent
+        let (ax, ay) = (s.plan.x[up], s.plan.y[up])
+        let (bx, by) = (s.plan.x[i], s.plan.y[i])
+        let sc = s.plan.scale[i]
+        let seed = i.to_f32() * 7.3
+        let air = s.net.hubs[i].wireless
+        // Offshoots first, so the trunk covers where they start.
+        for k in 0..9 {
+            let f = k.to_f32()
+            let p = 0.16 + f * 0.085
+            let (x, y) = route(ax, ay, bx, by, seed, 34.0 * sc, p)
+            let side: f32 = if k % 2 == 0 { 1.0 } else { -1.0 }
+            let angle = (if std.f32.abs(by - ay) > std.f32.abs(bx - ax) { 0.0 } else { 1.57 })
+                + (if side > 0.0 { 0.0 } else { 3.14159 }) + (noise(seed + f) - 0.5) * 1.6
+            twig(mut v, x, y, angle, (22.0 + noise(seed + f * 2.0) * 38.0) * sc, 2.6 * sc, seed + f * 11.0, clot(1.0))
+        }
+        vessel(mut v, ax, ay, bx, by, seed, 34.0 * sc, 11.0 * sc, 6.5 * sc, 1.0, air, false)
+        for k in 0..11 {
+            let p = (t * 0.15 + k.to_f32() / 11.0) % 1.0
+            let (x, y) = route(ax, ay, bx, by, seed, 34.0 * sc, 1.0 - p)
+            let off = (noise(k.to_f32() + seed) - 0.5) * 6.0
+            dot(mut v, x + off, y - off, 2.9, hot(1.0))
+            dot(mut v, x + off, y - off, 1.1, clot(1.0))
+        }
+    }
+}
+
+fn capillaries(s: State, mut v: ui.View<Msg>, t: f32) {
+    for i in 0..s.net.clients.len() {
+        if s.plan.slot[i] < 0 { continue }
+        let h = s.net.clients[i].hub
+        let (hx, hy) = (s.plan.x[h], s.plan.y[h])
+        let sc = s.plan.scale[h]
+        let (x, y) = vein_end(s.plan, s.net, i, t)
+        let f = i.to_f32()
+        let seed = f * 3.9 + 1.0
+        let wild = (14.0 + noise(f + 3.0) * 24.0 + std.f32.sin(t * 0.8 + f) * 1.6) * sc
+        let lit: f32 = if shown(s.net.clients[i], s.filter) { 1.0 } else { 0.14 }
+        let picked = s.pick == .Client(i)
+        for k in 0..3 {
+            let g = k.to_f32()
+            let p = 0.3 + g * 0.2 + noise(seed + g) * 0.1
+            let (px, py) = route(hx, hy, x, y, seed, wild, p)
+            let (qx, qy) = route(hx, hy, x, y, seed, wild, p + 0.04)
+            let along = std.f32.atan2(qy - py, qx - px)
+            let side: f32 = if (i + k) % 2 == 0 { 1.0 } else { -1.0 }
+            twig(mut v, px, py, along + side * (0.7 + noise(seed + g * 4.0) * 0.8), (14.0 + noise(seed + g * 9.0) * 24.0) * sc, 1.7 * sc, seed + g * 13.0, clot(lit))
+        }
+        vessel(mut v, hx, hy, x, y, seed, wild, 5.6 * sc, 1.5 * sc, lit, false, picked)
+        if lit < 0.5 { continue }
+        let rate = s.net.clients[i].rate
+        let n: u64 = if rate > 1000000 { 6 } else if rate > 100000 { 4 } else if rate > 10000 { 3 } else if rate > 1500 { 2 } else { 1 }
+        let speed: f32 = if rate > 1500 { 0.34 } else { 0.09 }
+        for k in 0..n {
+            let p = (t * speed + noise(f) + k.to_f32() / n.to_f32()) % 1.0
+            let (px, py) = route(hx, hy, x, y, seed, wild, 1.0 - p)
+            dot(mut v, px, py, 2.3, hot(1.0))
+        }
+    }
+}
+
+// ---- the heart ----
+
+/// How far `(x, y)` rises out of the page inside a tilted ellipsoid, 0 outside it.
+fn lobe(x: f32, y: f32, cx: f32, cy: f32, rx: f32, ry: f32, tilt: f32) -> f32 {
+    let c = std.f32.cos(tilt)
+    let sn = std.f32.sin(tilt)
+    let dx = x - cx
+    let dy = y - cy
+    let u = (dx * c + dy * sn) / rx
+    let w = (dy * c - dx * sn) / ry
+    let d = u * u + w * w
+    if d >= 1.0 { 0.0 } else { std.f32.sqrt(1.0 - d) * std.num.min<f32>(rx, ry) }
+}
+
+/// The muscle's surface in heart units (about -1..1, y downwards): two ventricles running down
+/// to an apex on the lower left of the picture, and an atrium at each shoulder.
+fn muscle(x: f32, y: f32) -> f32 {
+    let z = lobe(x, y, 0.10, 0.14, 0.66, 0.80, 0.55)
+    z = std.num.max<f32>(z, lobe(x, y, -0.26, 0.08, 0.50, 0.66, 0.35))
+    z = std.num.max<f32>(z, lobe(x, y, -0.27, 0.58, 0.27, 0.44, 0.75))
+    z = std.num.max<f32>(z, lobe(x, y, -0.56, -0.30, 0.34, 0.42, -0.25))
+    std.num.max<f32>(z, lobe(x, y, 0.50, -0.36, 0.36, 0.27, 0.45))
+}
+
+/// A thick great vessel along a quadratic curve, in heart units.
+fn trunk(mut v: ui.View<Msg>, cx: f32, cy: f32, k: f32, a: (f32, f32), m: (f32, f32), b: (f32, f32), r: f32, dim: bool) {
+    let (ax, ay) = a
+    let (mx, my) = m
+    let (bx, by) = b
+    for layer in 0..4 {
+        for i in 0..34 {
+            let p = i.to_f32() / 33.0
+            let q = 1.0 - p
+            let x = cx + k * (q * q * ax + 2.0 * q * p * mx + p * p * bx)
+            let y = cy + k * (q * q * ay + 2.0 * q * p * my + p * p * by)
+            let w = r * k
+            match layer {
+                0 => dot(mut v, x, y, w, clot(1.0))
+                1 => dot(mut v, x - w * 0.1, y - w * 0.1, w * 0.78, if dim { crimson(0.7) } else { crimson(1.0) })
+                2 => dot(mut v, x - w * 0.24, y - w * 0.24, w * 0.42, if dim { crimson(1.0) } else { red(0.9) })
+                _ => dot(mut v, x - w * 0.36, y - w * 0.36, w * 0.13, hot(if dim { 0.4 } else { 0.85 }))
+            }
+        }
+    }
+    // The cut end of the pipe.
+    dot(mut v, cx + k * bx, cy + k * by, r * k * 0.95, red(0.9))
+    dot(mut v, cx + k * bx, cy + k * by, r * k * 0.62, clot(1.0))
+}
+
+/// The gateway's heart. The atria squeeze just before the ventricles do.
+fn heart(mut v: ui.View<Msg>, cx: f32, cy: f32, size: f32, phase: f32, picked: bool) {
+    let atria = bump(phase, 0.10)
+    let ventricles = bump(phase, 0.28) + bump(phase, 0.50) * 0.45
+    let k = size * 1.28 * (1.0 - ventricles * 0.07 + atria * 0.035)
+    for g in 0..10 {
+        let f = g.to_f32()
+        dot(mut v, cx, cy, size * 1.9 - f * 4.5, red(0.007 + ventricles * 0.012))
+    }
+    // Behind the muscle: vena cava, the aorta's arch with its three branches.
+    trunk(mut v, cx, cy, k, (-0.50, -0.30), (-0.56, -0.80), (-0.52, -1.22), 0.135, true)
+    trunk(mut v, cx, cy, k, (0.02, -0.86), (0.00, -1.06), (-0.14, -1.34), 0.075, false)
+    trunk(mut v, cx, cy, k, (0.17, -0.90), (0.20, -1.12), (0.16, -1.42), 0.065, false)
+    trunk(mut v, cx, cy, k, (0.32, -0.84), (0.42, -1.04), (0.46, -1.30), 0.065, false)
+    trunk(mut v, cx, cy, k, (-0.20, -0.30), (-0.08, -1.28), (0.54, -0.60), 0.19, false)
+
+    let step: f32 = 2.5 / k
+    let y: f32 = -0.85
+    let row: u64 = 0
+    while y <= 1.05 {
+        let x: f32 = -0.95 + (if row % 2 == 0 { 0.0 } else { step / 2.0 })
+        while x <= 0.92 {
+            let z = muscle(x, y)
+            if z > 0.0 {
+                // Slope of the surface gives the light; streaks follow the muscle fibres.
+                let gx = muscle(x + 0.04, y) - z
+                let gy = muscle(x, y + 0.04) - z
+                let nx = -gx / 0.04
+                let ny = -gy / 0.04
+                let len = std.f32.sqrt(nx * nx + ny * ny + 1.0)
+                let facing = (-nx * 0.52 - ny * 0.60 + 0.61) / len
+                let fibre = std.f32.sin((x * 0.82 + y * 0.57) * 9.0 + std.f32.sin((y - x) * 7.0) * 1.8) * 0.055
+                let speck = (noise(x * 91.0 + y * 53.0) - 0.5) * 0.09
+                // The groove between the two ventricles, and the one under the atria.
+                let front = std.f32.abs(x - (0.16 - y * 0.42 + std.f32.sin(y * 6.0) * 0.035))
+                let top = std.f32.abs(y - (-0.20 + x * 0.20 + std.f32.sin(x * 8.0) * 0.03))
+                let groove = (if y > -0.2 && front < 0.07 { (0.07 - front) * 3.2 } else { 0.0 })
+                    + (if top < 0.08 { (0.08 - top) * 3.0 } else { 0.0 })
+                let tone = std.num.max<f32>(0.0, std.num.min<f32>(1.0, 0.12 + std.num.max<f32>(0.0, facing) * 0.82 + fibre + speck - groove))
+                let shine = std.num.max<f32>(0.0, facing - 0.93) * 11.0 * (1.0 + speck * 5.0)
+                let warm = if picked { 30.0 } else { 0.0 }
+                let ink = ui.Color.srgb(
+                    std.num.min<f32>(255.0, 34.0 + tone * 188.0 + shine * 40.0 + warm).to_u8(),
+                    std.num.min<f32>(255.0, 2.0 + tone * tone * 30.0 + shine * 150.0).to_u8(),
+                    std.num.min<f32>(255.0, 9.0 + tone * tone * 42.0 + shine * 150.0).to_u8(),
+                    1.0)
+                dot(mut v, cx + x * k, cy + y * k, 2.0, ink)
+            }
+            x += step
+        }
+        y += step * 0.87
+        row += 1
+    }
+
+    // Pulmonary trunk in front, then the coronary arteries over the surface.
+    trunk(mut v, cx, cy, k, (0.06, -0.24), (-0.02, -0.82), (0.56, -0.84), 0.14, true)
+    coronary(mut v, cx, cy, k, (0.08, -0.22), (-0.24, 0.66), 4.0, 2.6)
+    coronary(mut v, cx, cy, k, (-0.30, -0.16), (-0.66, 0.30), 9.0, 2.2)
+    coronary(mut v, cx, cy, k, (0.20, -0.20), (0.60, 0.22), 15.0, 2.1)
+}
+
+fn coronary(mut v: ui.View<Msg>, cx: f32, cy: f32, k: f32, from: (f32, f32), to: (f32, f32), seed: f32, r: f32) {
+    let (fx, fy) = from
+    let (tx, ty) = to
+    let ax = cx + fx * k
+    let ay = cy + fy * k
+    let bx = cx + tx * k
+    let by = cy + ty * k
+    let down = std.f32.atan2(by - ay, bx - ax)
+    for i in 0..5 {
+        let f = i.to_f32()
+        let (x, y) = route(ax, ay, bx, by, seed, 7.0, 0.12 + f * 0.17)
+        let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+        twig(mut v, x, y, down + side * (0.8 + noise(seed + f) * 0.6), k * (0.18 + noise(seed + f * 3.0) * 0.18), r * 0.55, seed + f * 7.0, clot(0.95))
+    }
+    vessel(mut v, ax, ay, bx, by, seed, 7.0, r, 0.8, 1.0, false, false)
+}
+
+/// An access point or switch, as a dimpled red blood cell.
+fn cell(mut v: ui.View<Msg>, cx: f32, cy: f32, size: f32, swell: f32, picked: bool) {
+    let r = size * (1.0 + swell * 0.07)
+    for g in 0..7 {
+        let f = g.to_f32()
+        dot(mut v, cx, cy, r + 15.0 - f * 2.4, red(0.008))
+    }
+    dot(mut v, cx, cy, r, clot(1.0))
+    let step: f32 = if size < 30.0 { 3.6 } else { 4.2 }
+    let y = -r
+    let row: u64 = 0
+    while y <= r {
+        let x = -r + (if row % 2 == 0 { 0.0 } else { step / 2.0 })
+        while x <= r {
+            let d = std.f32.sqrt(x * x + y * y) / r
+            if d <= 0.96 {
+                // Thick rim, hollow middle, lit from the upper left.
+                let rim = 1.0 - std.f32.abs(d - 0.66) * 2.2
+                let tone = std.num.max<f32>(0.08, rim - (x + y) / r * 0.22)
+                dot(mut v, cx + x, cy + y, 0.6 + tone * step * 0.34, if picked || tone > 0.8 { hot(std.num.min<f32>(1.0, tone)) } else { red(std.num.min<f32>(1.0, 0.35 + tone)) })
+            }
+            x += step
+        }
+        y += step * 0.87
+        row += 1
+    }
+}
+
+/// A drop of blood with its point upwards.
+fn drop(mut v: ui.View<Msg>, x: f32, y: f32, r: f32, ink: ui.Color) {
+    for k in 0..7 {
+        let p = k.to_f32() / 7.0
+        dot(mut v, x, y - r * 2.1 + p * r * 1.9, 0.5 + p * r * 0.86, ink)
+    }
+    dot(mut v, x, y, r, ink)
+}
+
+/// A scrolling heart trace along the bottom.
+fn trace(mut v: ui.View<Msg>, rate: u64, t: f32) {
+    let x: f32 = 350.0
+    let last: f32 = 0.0
+    while x < 1180.0 {
+        // One beat is 170 points wide.
+        let p = ((x - 350.0) / 170.0 + t * rate.to_f32() / 60.0) % 1.0
+        let lift = bump(p * 3.0, 0.9) * 6.0 - bump(p * 3.0, 1.22) * 8.0 + bump(p * 3.0, 1.38) * 38.0
+            - bump(p * 3.0, 1.55) * 14.0 + bump(p * 2.0, 1.35) * 10.0
+        let fade = (x - 350.0) / 830.0
+        let from = std.num.min<f32>(last, lift)
+        let tall = std.f32.abs(lift - last)
+        block(mut v, x, 682.0 - from - tall, 2.0, tall + 2.0, hot(0.15 + fade * 0.85))
+        last = lift
+        x += 2.0
+    }
+    write(mut v, 1096.0, 694.0, "$rate bpm", 12.0, hot(1.0))
+}
+
+fn name_tag(mut v: ui.View<Msg>, x: f32, y: f32, text: str, size: f32, ink: ui.Color) {
+    block(mut v, x - 3.0, y, width(text, size) + 6.0, size + 4.0, ui.Color.from_rgb(657930u32, 0.85))
+    write(mut v, x, y, text, size, ink)
+}
+
+fn anatomy(s: State, mut v: ui.View<Msg>, t: f32) {
+    let swell = beat(s.net, t)
+    capillaries(s, mut v, t)
+    arteries(s, mut v, t)
+    for i in 0..s.net.hubs.len() {
+        let (x, y) = (s.plan.x[i], s.plan.y[i])
+        let r = planet_size(s.plan, s.net, i)
+        let picked = s.pick == .Hub(i)
+        if i == 0 { heart(mut v, x, y, r, t * bpm(s.net).to_f32() / 60.0 % 1.0, picked) } else { cell(mut v, x, y, r, swell, picked) }
+        if picked { reticle(mut v, x, y, if i == 0 { r + 38.0 } else { r + 18.0 }, t) }
+        let name = s.net.hubs[i].name
+        let ny = if i == 0 { y + r + 32.0 } else if r < 30.0 { y - r - 24.0 } else { y + r + 14.0 }
+        name_tag(mut v, x - width(name, 12.0) / 2.0, ny, name, 12.0, paper(1.0))
+    }
+    for i in 0..s.net.clients.len() {
+        if s.plan.slot[i] < 0 { continue }
+        let (x, y) = vein_end(s.plan, s.net, i, t)
+        let h = s.net.clients[i].hub
+        let hx = s.plan.x[h]
+        let picked = s.pick == .Client(i)
+        let lit: f32 = if shown(s.net.clients[i], s.filter) { 1.0 } else { 0.14 }
+        let iot = s.net.clients[i].iot
+        dot(mut v, x, y, 10.0, red(0.1 * lit))
+        drop(mut v, x, y, 6.0, if picked { hot(lit) } else { red(lit) })
+        // IoT drops are clotted: dark in the middle.
+        if iot { dot(mut v, x, y, 3.2, clot(lit)) } else { dot(mut v, x - 2.0, y - 1.5, 1.6, paper(0.85 * lit)) }
+        if picked { reticle(mut v, x, y - 3.0, 17.0, t) }
+        if !picked && s.plan.scale[h] < 0.75 { continue }
+        let name = s.net.clients[i].name
+        let w = width(name, 10.5)
+        let lx = if x < hx - 40.0 { x - 15.0 - w } else { x + 15.0 }
+        if picked {
+            let _ = stamped(mut v, lx - 4.0, y - 7.0, name, 10.5, i.to_f32())
+        } else {
+            name_tag(mut v, lx, y - 7.0, name, 10.5, paper(0.7 * lit))
+        }
+    }
+    overflow(s, mut v)
+    trace(mut v, bpm(s.net), t)
+}
