@@ -91,8 +91,8 @@ The app refreshes about every 16 seconds.
 
 ## How it treats your data
 
-- The key is stored in the login Keychain. After rebuilding the app, macOS may ask again whether it
-  may read it.
+- The key is stored in the login Keychain and read once each time the app starts. After rebuilding
+  the app, macOS asks once whether it may read it: choose **Always Allow**, or paste the key again.
 - The app compares the gateway's public key with the one you trusted **before** it sends anything.
   A new gateway or certificate needs a new **check** and **trust**, and the key again.
 - It talks to your gateway only. The last snapshot (device names and addresses) is cached in

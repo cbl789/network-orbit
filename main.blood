@@ -467,8 +467,6 @@ fn draw(s: State, mut v: ui.View<Msg>) {
 }
 
 const TICK_MS: i64 = 2000
-/// Fetch from the gateway every this many ticks.
-const FETCH_EVERY: u64 = 8
 
 /// The identity behind a selection, so it survives a refresh that reorders the lists.
 fn picked_id(s: State) -> str {
@@ -647,7 +645,7 @@ pub fn main() -> u8 {
                         return shot(mut state, args[i + 1], pick, 90)
                     }
                 }
-                if !state.demo { helper(state.me, "", "") }
+                if !state.demo { helper(state.me, "watch", "") }
                 let sh = ui.Window.open(WIN_W, WIN_H, "Network Orbit", .Dark, .Standard {})
                 if !sh.is_open() { return 2 }
                 defer sh.close()
@@ -656,10 +654,7 @@ pub fn main() -> u8 {
                 ui.dispatch(mut scene, mut state, Msg.Frame)
                 sh.run_with(mut scene, mut state, 16, draw, { mut s, move msg, move cmds =>
                     if msg is .Tick && !s.demo {
-                        let busy = reap()
-                        s.ticks += 1
-                        // Never two refreshes at once: each could raise its own Keychain prompt.
-                        if !busy && s.ticks % FETCH_EVERY == 0 && !s.setup.trusted.is_empty() { helper(s.me, "", "") }
+                        reap()
                         if s.settings { s.setup = read_setup() }
                         reload(mut s, path)
                     }

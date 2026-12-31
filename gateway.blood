@@ -36,7 +36,8 @@ extern service Mac {
     // Keychain.
     fn item_find(query: u64, mut result: u64) -> i32 = "SecItemCopyMatching"
     fn item_add(attributes: u64, result: u64) -> i32 = "SecItemAdd"
-    fn item_update(query: u64, attributes: u64) -> i32 = "SecItemUpdate"
+    fn item_delete(query: u64) -> i32 = "SecItemDelete"
+    fn parent() -> i32 = "getppid"
     fn data(alloc: u64, bytes: [u8]) -> u64 = "CFDataCreate"
     // Clipboard.
     fn board(name: u64, mut out: u64) -> i32 = "PasteboardCreate"

@@ -67,22 +67,12 @@ fn get(path: str, key: str) -> Option<Vec<u8>> needs { Mac, std.Unsafe, std.sys.
     .None
 }
 
-fn refresh() needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if pref("host").is_empty() || pref("pin").is_empty() {
-        say("not set up yet")
-        return
-    }
-    if !have_key() {
-        say("no API key for this gateway")
-        return
-    }
-    let key = read_key()
-    if !good_token(key, 16) {
-        say("could not read the key")
-        return
-    }
+/// Fetches once with a key the caller already holds.
+fn refresh(key: str) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let site = pref("site")
     if site.is_empty() { site = "default" }
+    // Remember the sites, so switching between them never needs the key.
+    if get("self/sites", key) is .Some(body) { set_pref("sites", site_names(body.view_of())) }
     let .Some(devices) = get("s/$site/stat/device", key) else { return }
     let .Some(stations) = get("s/$site/stat/sta", key) else { return }
     let (name, _) = split_host(pref("host"))
@@ -96,11 +86,11 @@ fn refresh() needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     }
 }
 
-fn next_site(now: str, key: str) -> Option<str> needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    let .Some(body) = get("self/sites", key) else { return .None }
+/// The site names in the gateway's answer, sorted and joined with commas.
+fn site_names(body: [u8]) -> str {
     let names: Vec<str> = []
     try {
-        let list = std.json.Cursor.new(body.view_of()).field("data")?
+        let list = std.json.Cursor.new(body).field("data")?
         loop {
             match list.next_elem()? {
                 .Some(c) => {
@@ -111,18 +101,79 @@ fn next_site(now: str, key: str) -> Option<str> needs { Mac, std.Unsafe, std.sys
             }
         }
     } catch { std.json.Bad { .. } => {} }
-    if names.len() == 0 { return .None }
     names.sort()
-    let at: u64 = 0
-    for i in 0..names.len() { if names[i] == now { at = i + 1 } }
-    .Some(names[at % names.len()].clone())
+    std.text.join(names, ",")
 }
 
-/// `verb` is empty (refresh), probe, trust, savekey, site or iot.
+/// The name after `now` in a comma-separated list, wrapping round; empty if there is none.
+fn next_site(all: str, now: str) -> str {
+    let names = all.split(",")
+    let at: u64 = 0
+    for i in 0..names.len() { if names[i] == now { at = i + 1 } }
+    let next = names[at % names.len()].clone()
+    if good_token(next, 1) { move next } else { "" }
+}
+
+/// Tells the running watcher that something changed, so it fetches at once.
+fn poke() needs { Mac, std.sys.Env } {
+    let n: u64 = try { std.num.parse_u64(pref("poke"))? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+    let next = n + 1
+    set_pref("poke", "$next")
+}
+
+/// The one long-running job: fetches every 16 seconds until the app that started it is gone.
+/// The key is read once and kept, so macOS asks at most once per launch, and a refusal is not
+/// asked again until a new key is pasted.
+fn watch() needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let app = Mac.parent()
+    let key = ""
+    let stamp = ""
+    let refused = false
+    while app > 1 && Mac.parent() == app {
+        let id = cf(domain())
+        let _ = Mac.pref_sync(id)
+        Mac.release(id)
+        let now = "${pref("keypin")} ${pref("keystamp")}"
+        if now != stamp {
+            stamp = move now
+            key = ""
+            refused = false
+        }
+        let poked = pref("poke")
+        if pref("host").is_empty() || pref("pin").is_empty() {
+            say("not set up yet")
+        } else if !have_key() {
+            say("no API key for this gateway")
+        } else {
+            if key.is_empty() && !refused {
+                key = read_key()
+                if !good_token(key, 16) {
+                    key = ""
+                    refused = true
+                }
+            }
+            if refused { say("no access to the key. paste it again") } else { refresh(key) }
+        }
+        // Sixteen seconds, cut short by a change of settings or the app closing.
+        for _ in 0..16 {
+            std.sys.Clock.sleep(std.time.millis(1000))
+            let again = cf(domain())
+            let _ = Mac.pref_sync(again)
+            Mac.release(again)
+            if pref("poke") != poked || Mac.parent() != app { break }
+        }
+    }
+}
+
+/// `verb` is watch, probe, trust, savekey, site or iot. Only `watch` and `savekey` see the key.
 fn run_helper(verb: str, value: str) needs { Mac, std.Unsafe, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let _ = Mac.umask(63)
     try { std.sys.Fs.make_dir_all("${home_dir()}/data")? } catch { std.sys.IoError { .. } => {} }
     match verb {
+        "watch" => watch()
         "probe" => {
             set_pref("seenpin", "")
             if !good_host(value) {
@@ -148,14 +199,10 @@ fn run_helper(verb: str, value: str) needs { Mac, std.Unsafe, std.sys.Env, std.s
             set_pref("pin", seen)
             set_pref("seenpin", "")
             set_pref("site", "default")
+            set_pref("sites", "")
             try { std.sys.Fs.remove("${home_dir()}/data/network.json")? } catch { std.sys.IoError { .. } => {} }
-            if have_key() {
-                set_pref("note", "trusted")
-                refresh()
-            } else {
-                say("no API key for this gateway")
-                set_pref("note", "trusted. now paste an API key")
-            }
+            set_pref("note", if have_key() { "trusted" } else { "trusted. now paste an API key" })
+            poke()
         }
         "savekey" => {
             let pin = pref("pin")
@@ -173,30 +220,32 @@ fn run_helper(verb: str, value: str) needs { Mac, std.Unsafe, std.sys.Env, std.s
                 return
             }
             set_pref("keypin", pin)
+            set_pref("keystamp", now_text())
             set_pref("note", "key saved to the Keychain")
-            refresh()
+            poke()
         }
         "site" => {
-            if !have_key() {
-                set_pref("note", "save an API key first")
-                return
-            }
-            let now = pref("site")
-            let .Some(site) = next_site(now, read_key()) else {
-                set_pref("note", "could not list the sites")
+            let site = next_site(pref("sites"), pref("site"))
+            if site.is_empty() {
+                set_pref("note", "the sites are not known yet")
                 return
             }
             set_pref("site", site)
             set_pref("note", "showing site $site")
-            refresh()
+            poke()
         }
         "iot" => {
             set_pref("iot", value)
             set_pref("note", "saved")
-            refresh()
+            poke()
         }
-        _ => refresh()
+        _ => {}
     }
+}
+
+test "sites are stepped through in order" {
+    assert next_site("default,office", "default") == "office" && next_site("default,office", "office") == "default"
+    assert next_site("", "default").is_empty()
 }
 
 test "hosts and keys are checked before use" {

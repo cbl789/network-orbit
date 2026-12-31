@@ -93,19 +93,14 @@ fn data_text(data: u64) -> str needs { Mac } {
     try { std.text.from_utf8_slice(bytes.view_of())? } catch { std.Malformed { .. } => "" }
 }
 
+/// Replaces the item instead of updating it, so it belongs to this app and macOS lets it read the
+/// key again without asking.
 fn save_key(key: str) -> bool needs { Mac, std.sys.Env, std.Unsafe } {
     let query = key_query()
+    let _ = Mac.item_delete(query)
     let secret = Mac.data(0, std.bytes.of_str(key).view_of())
-    let status: i32 = if key_exists() {
-        let changes = new_dictionary()
-        Mac.set(changes, constant(c"kSecValueData"), secret)
-        let done = Mac.item_update(query, changes)
-        Mac.release(changes)
-        done
-    } else {
-        Mac.set(query, constant(c"kSecValueData"), secret)
-        Mac.item_add(query, 0)
-    }
+    Mac.set(query, constant(c"kSecValueData"), secret)
+    let status = Mac.item_add(query, 0)
     Mac.release(secret)
     Mac.release(query)
     status == 0

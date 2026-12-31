@@ -32,16 +32,11 @@ fn read_setup() -> Setup needs { Mac, std.sys.Env, std.Unsafe } {
     }
 }
 
-/// Collects helpers that have finished, so they do not linger as zombies, and says whether one is
-/// still working (for example waiting for a Keychain prompt).
-fn reap() -> bool needs { Mac } {
+/// Collects helpers that have finished, so they do not linger as zombies.
+fn reap() needs { Mac } {
     let status: i32 = 0
-    loop {
-        // -1 is any child, 1 is WNOHANG: 0 means a child is still running.
-        let done = Mac.waitpid(-1, mut status, 1)
-        if done <= 0 { return done == 0 }
-    }
-    false
+    // -1 is any child, 1 is WNOHANG.
+    while Mac.waitpid(-1, mut status, 1) > 0 {}
 }
 
 /// Starts a detached copy of this program to do one job.
